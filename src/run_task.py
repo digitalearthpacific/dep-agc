@@ -36,8 +36,8 @@ from src.utils import (
 
 
 logger = logging.getLogger('dep-agc')
-DATASET_ID = 'aboveground-carbon'
-OUTPUT_PREFIX = 'local-agc'
+DATASET_ID = 'agc'
+OUTPUT_PREFIX = 'dep'
 MODEL_CACHE = Path('models')
 MODEL_FILES = (MODEL_WEIGHTS, 'training_config.cfg')
 MODEL_CHECKSUM = 'model.sha256'

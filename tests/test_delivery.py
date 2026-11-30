@@ -14,7 +14,6 @@ from zipfile import ZipFile
 
 from botocore.exceptions import ClientError
 from dep_tools.grids import PACIFIC_GRID_10
-from dep_tools.namers import S3ItemPath
 import numpy as np
 from odc.geo.xr import wrap_xr
 import pystac
@@ -40,17 +39,15 @@ SIGNED_MODEL_URIS = (
     f'{MODEL_ZIP_URI}?AWSAccessKeyId=second&Expires=60&Signature=signature-2',
 )
 MODEL_DATA = {'Delta1_model_traced.pth': b'model weights', 'training_config.cfg': b'training config'}
-VERSION = '0.1.0-review.5'
+VERSION = '0.1.0'
 COMMAND = Typer(add_completion=False)
 COMMAND.command()(main)
 
 
 def keys(tile_id, year):
-    tile_index = tuple(map(int, tile_id.split('_')))
-    namer = S3ItemPath(bucket=BUCKET, sensor='s2', dataset_id='aboveground-carbon',
-                       version=VERSION, time=str(year), prefix='local-agc',
-                       make_hrefs_https=False)
-    return {name: namer.path(tile_index, name) for name in ('carbon', 'status')} | {'item': namer.stac_path(tile_index)}
+    col, row = tile_id.split('_')
+    stem = f'dep_s2_agc/0-1-0/{col}/{row}/{year}/dep_s2_agc_{tile_id}_{year}'
+    return {'carbon': f'{stem}_carbon.tif', 'status': f'{stem}_status.tif', 'item': f'{stem}.stac-item.json'}
 
 
 def model_zip_response(entries):
@@ -234,9 +231,10 @@ class DeliveryTests(unittest.TestCase):
         path = self.store/paths['item']
         json.dumps(json.loads(path.read_text(encoding='utf-8')), allow_nan=False)
         item = pystac.Item.from_file(path)
-        self.assertEqual(item.id, f'local-agc_s2_aboveground-carbon_{tile_id}_2024')
+        self.assertEqual(item.id, f'dep_s2_agc_{tile_id}_2024')
+        self.assertEqual(item.collection_id, 'dep_s2_agc')
         self.assertEqual(item.get_single_link('collection').get_href(),
-                         f'{COLLECTION_ROOT}/local-agc_s2_aboveground-carbon')
+                         f'{COLLECTION_ROOT}/dep_s2_agc')
         self.assertEqual(item.properties['start_datetime'], '2024-01-01T00:00:00Z')
         self.assertEqual(item.properties['end_datetime'], '2024-12-31T23:59:59Z')
         self.assertEqual(item.properties['agc:model_uri'], MODEL_ZIP_URI)

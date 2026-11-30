@@ -16,23 +16,23 @@ environment. In the container, pass the same arguments to the image entry point.
 You need a GPU and credentials that can check for existing Items and write to
 your output bucket.
 
-Replace `your-dep-bucket` in both arguments with the DEP S3 bucket that hosts the
-publicly readable model ZIP and receives the carbon and status COGs and STAC Item
-JSON. Set the collections URL to your output catalogue. The ZIP for model
+The example uses the public model ZIP and output bucket in DEP staging. The
+collections URL is a placeholder until DEP confirms it. The ZIP for model
 `24123113h21` must contain `Delta1_model_traced.pth` and `training_config.cfg`.
 
 ```sh
 python -m src.run_task \
   --tile-id 075_025 --year 2024 \
-  --model-zip-uri https://your-dep-bucket.s3.us-west-2.amazonaws.com/aboveground-carbon/models/dep-agc-model-24123113h21.zip \
-  --output-bucket your-dep-bucket \
-  --version 0.1.0-review.5 \
+  --model-zip-uri https://dep-public-staging.s3.us-west-2.amazonaws.com/dep_s2_agc/models/dep-agc-model-24123113h21.zip \
+  --output-bucket dep-public-staging \
+  --version 0.1.0 \
   --collection-url-root https://stac.example.org/collections
 ```
 
 Use `--year 2024-2025` to process both years in order. `--version` selects the
-output path in S3. A year with an existing STAC Item is skipped unless you pass
-`--overwrite`.
+output path in S3. This example writes to
+`s3://dep-public-staging/dep_s2_agc/0-1-0/075/025/2024/`.
+A year with an existing STAC Item is skipped unless you pass `--overwrite`.
 
 The runner caches the ZIP, extracted model files, and ZIP checksum under
 `models/<ZIP filename>/<stable URL hash>/` in its working directory. Use a new
