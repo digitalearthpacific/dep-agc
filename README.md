@@ -44,7 +44,7 @@ a complete cache entry prepopulated in each pod's `models/`.
 ## Outputs
 
 Each processed year produces two Cloud Optimized GeoTIFFs, `carbon` and `status`, beside
-the year-qualified STAC Item. The command prints each published Item's S3 URI.
+the year-qualified STAC Item. The command prints each published Item's HTTPS URL.
 The Item records the model ZIP's stable HTTPS URL in `agc:model_uri` and the
 archive checksum in `agc:model_sha256`. The URL excludes signing credentials
 and fragments and preserves an S3 `versionId` if supplied.

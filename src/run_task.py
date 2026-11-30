@@ -160,7 +160,7 @@ def main(
         pending = []
         for observation_year in years:
             itempath = S3ItemPath(bucket=output_bucket, sensor='s2', dataset_id=DATASET_ID, version=version,
-                                  time=str(observation_year), prefix=OUTPUT_PREFIX, make_hrefs_https=False)
+                                  time=str(observation_year), prefix=OUTPUT_PREFIX)
             # Skip years with an existing STAC Item unless --overwrite is set.
             if not overwrite:
                 key = itempath.stac_path(tile_index)

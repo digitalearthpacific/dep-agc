@@ -97,7 +97,6 @@ def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, m
     item.bbox = antimeridian.bbox(footprint)
     item.datetime = None
     item.properties.update(datetime=None, start_datetime=start, end_datetime=end)
-    item.make_asset_hrefs_relative()
     for name, asset in item.assets.items():
         for band in asset.extra_fields.get('raster:bands', []):
             band['unit'] = UNITS[name]

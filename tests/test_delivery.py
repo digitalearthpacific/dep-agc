@@ -30,7 +30,8 @@ from src.utils import GEOMAD_ITEMS_URL, MODEL_BUFFER, STATUS_NODATA
 
 TILE = '075_025'
 BUCKET = 'agc-fixture-output'
-PREFIX = f's3://{BUCKET}/'
+BUCKET_REGION = 'us-west-2'
+HTTPS_PREFIX = f'https://{BUCKET}.s3.{BUCKET_REGION}.amazonaws.com/'
 COLLECTION_ROOT = 'https://catalog.example.org/v1/collections'
 MODEL_ZIP_NAME = 'dep-agc-model-24123113h21.zip'
 MODEL_ZIP_URI = f'https://example.org/models/{MODEL_ZIP_NAME}'
@@ -108,6 +109,7 @@ class DeliveryTests(unittest.TestCase):
         self.client.put_object.side_effect = self.put
         session = self.enterContext(patch('src.run_task.boto3.Session'))
         session.return_value.client.return_value = self.client
+        self.enterContext(patch('dep_tools.namers.get_s3_bucket_region', return_value=BUCKET_REGION))
         self.download = self.enterContext(patch('src.run_task.requests.get'))
         response = model_zip_response(MODEL_DATA | {'README.txt': b'unused'})
         self.model_sha256 = sha256(b''.join(response.iter_content.return_value)).hexdigest()
@@ -148,8 +150,8 @@ class DeliveryTests(unittest.TestCase):
         return {'ResponseMetadata': {'HTTPStatusCode': 200}}
 
     def open_raster(self, path, *args, **kwargs):
-        if isinstance(path, str) and path.startswith(PREFIX):
-            path = self.store/path.removeprefix(PREFIX)
+        if isinstance(path, str) and path.startswith(HTTPS_PREFIX):
+            path = self.store/path.removeprefix(HTTPS_PREFIX)
         return self.real_open(path, *args, **kwargs)
 
     def tile_dataset(self, year, cover, tile, buffered, *, model_dir):
@@ -186,7 +188,7 @@ class DeliveryTests(unittest.TestCase):
                 with self.subTest(tile=tile_id):
                     result = self.invoke(tile_id=tile_id, model_uri=model_uri)
                     self.assertEqual(result.exit_code, 0, result.output)
-                    self.assertEqual(result.stdout.splitlines(), [PREFIX + keys(tile_id, 2024)['item']])
+                    self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + keys(tile_id, 2024)['item']])
                     item = self.assert_annual_products(tile_id)
                     self.assertEqual(item.properties['processing:software'], {
                         'https://github.com/digitalearthpacific/dep-agc': commit,
@@ -229,8 +231,10 @@ class DeliveryTests(unittest.TestCase):
     def assert_annual_products(self, tile_id):
         paths = keys(tile_id, 2024)
         path = self.store/paths['item']
-        json.dumps(json.loads(path.read_text(encoding='utf-8')), allow_nan=False)
-        item = pystac.Item.from_file(path)
+        document = json.loads(path.read_text(encoding='utf-8'))
+        json.dumps(document, allow_nan=False)
+        item = pystac.Item.from_dict(document)
+        self.assertEqual(item.get_self_href(), HTTPS_PREFIX + paths['item'])
         self.assertEqual(item.id, f'dep_s2_agc_{tile_id}_2024')
         self.assertEqual(item.collection_id, 'dep_s2_agc')
         self.assertEqual(item.get_single_link('collection').get_href(),
@@ -258,8 +262,7 @@ class DeliveryTests(unittest.TestCase):
         for name, asset in item.assets.items():
             with self.subTest(asset=name):
                 target = self.store/paths[name]
-                self.assertEqual(Path(asset.href), Path(target.name))
-                self.assertEqual(Path(asset.get_absolute_href()), target)
+                self.assertEqual(asset.href, HTTPS_PREFIX + paths[name])
                 self.assertEqual(asset.roles, ['data'])
                 self.assertTrue(cog_validate(target, strict=True, quiet=True)[0])
                 with rasterio.open(target) as cog:
@@ -281,7 +284,7 @@ class DeliveryTests(unittest.TestCase):
         self.seed(partial['carbon'], b'incomplete COG')
         result = self.invoke('2024-2025')
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.stdout.splitlines(), [PREFIX + partial['item']])
+        self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + partial['item']])
         self.assertEqual([call.args[0] for call in self.process.call_args_list], [2025])
         self.assertEqual(self.writes, self.expected_writes(TILE, 2025))
         self.assertEqual((self.store/completed).read_bytes(), b'previous Item')
@@ -291,7 +294,7 @@ class DeliveryTests(unittest.TestCase):
         self.writes.clear()
         result = self.invoke(overwrite=True)
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.stdout.splitlines(), [PREFIX + completed])
+        self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + completed])
         self.assertEqual(self.writes, self.expected_writes(TILE, 2024, item_condition=None))
         self.client.head_object.assert_not_called()
         self.assertEqual(json.loads((self.store/completed).read_text())['type'], 'Feature')
@@ -301,7 +304,7 @@ class DeliveryTests(unittest.TestCase):
         self.failed_asset = failing['status']
         result = self.invoke('2024-2026')
         self.assertEqual(result.exit_code, 1, result.output)
-        self.assertEqual(result.stdout.splitlines(), [PREFIX + first['item']])
+        self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + first['item']])
         self.assertTrue(all((self.store/key).is_file() for key in first.values()))
         self.assertFalse((self.store/failing['item']).exists())
         self.assertEqual([key for key, _ in self.writes], [*first.values(), failing['carbon'], failing['status']])
