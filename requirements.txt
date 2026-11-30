@@ -27,7 +27,7 @@ cryptography==50.0.2
 dask==2026.8.0
 dask-gateway==2026.3.0
 decorator==5.3.1
-dep-tools @ git+https://github.com/digitalearthpacific/dep-tools.git@8eb5c59a3f56c33d858b2a03d2feba6eddd656be
+dep-tools @ git+https://github.com/digitalearthpacific/dep-tools.git@ae5207ccab3b1c7121854f814819bd166bc6b1f9
 distributed==2026.8.0
 filelock==4.2.12
 fiona==1.10.1

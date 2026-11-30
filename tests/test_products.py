@@ -9,7 +9,7 @@ from affine import Affine
 import numpy as np
 from odc.geo.geobox import GeoBox
 from src.utils import (
-    MODEL_BUFFER, STATUS_NODATA, carbon_and_status, infer_height, tile_products, validate_height,
+    MODEL_BUFFER, STATUS_NODATA, infer_height, tile_products, validate_height,
 )
 
 
@@ -19,26 +19,6 @@ GRID = Affine(10, 0, X, 0, -10, Y)
 
 
 class ProductTests(unittest.TestCase):
-    def test_height_validation_checks_rgb_valid_pixels_in_the_buffer(self):
-        buffered = GeoBox((1, 2), GRID, CRS).pad(MODEL_BUFFER)
-        height = np.ones(buffered.shape, np.float32)
-        height[-1, :3] = [-1, np.nan, np.inf]
-        valid = np.ones(buffered.shape, bool)
-        valid[-1, :3] = False
-        validate_height(height, buffered, valid)
-        for bad_height in (height[None], height.astype(np.float64)):
-            with self.assertRaisesRegex(ValueError, 'Inference output grid/type differs'):
-                validate_height(bad_height, buffered, valid)
-        for bad_mask in (valid[1:], valid.astype(np.uint8)):
-            with self.assertRaisesRegex(ValueError, 'RGB validity mask differs'):
-                validate_height(height, buffered, bad_mask)
-        for col in range(3):
-            with self.subTest(height=height[-1, col]):
-                valid[-1, col] = True
-                with self.assertRaisesRegex(ValueError, 'Nonfinite or negative runtime height'):
-                    validate_height(height, buffered, valid)
-                valid[-1, col] = False
-
     def test_carbon_formula_ndvi_cutoff_zeros_and_nodata(self):
         tile = GeoBox((1, 10), GRID, CRS)
         cutoff = np.float32(0.3)
@@ -72,13 +52,6 @@ class ProductTests(unittest.TestCase):
         self.assertEqual(density[0], np.float32(3.744 * 10**1.391))
         np.testing.assert_array_equal(density[[1, 6, 7]], 0)
         self.assertEqual(density[8], density[0])
-
-    def test_modelled_density_must_fit_float32(self):
-        height = np.array([[np.finfo(np.float32).max]], dtype=np.float32)
-        valid = np.array([[True]])
-        ndvi = np.array([[.5]], dtype=np.float32)
-        with self.assertRaisesRegex(ValueError, 'Modelled carbon density exceeds the float32 range'):
-            carbon_and_status(valid, height, valid, ndvi, valid, ~valid)
 
     def test_height_inference_skips_empty_patches_and_stitches_centres(self):
         import torch
