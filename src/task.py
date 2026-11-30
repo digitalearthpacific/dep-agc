@@ -4,20 +4,32 @@ import json
 from math import isnan
 
 import antimeridian
-from dep_tools.stac_utils import set_stac_properties
+from dep_tools.stac_utils import set_derived_from, set_stac_properties
 import rasterio
 from shapely import orient_polygons
 from shapely.geometry import box, mapping
 from shapely.ops import unary_union
 
 from src.utils import (
-    GEOMAD_COLLECTION, GEOMAD_ITEMS_URL, STATUS_ASSUMED_ZERO, STATUS_NODATA, SUPPORTED_VERSION, check_geomad_sources,
+    GEOMAD_COLLECTION, NDVI_CUTOFF, STATUS_ASSUMED_ZERO, STATUS_NODATA, SUPPORTED_VERSION, check_geomad_sources,
 )
 
 
 UNITS = {'carbon': 't C/ha', 'status': '1'}
-STATUS = {'0':'excluded water', '1':'unavailable inputs', '4':'modelled (including genuine zero)',
-          '5':'unknown classification', str(STATUS_ASSUMED_ZERO):'NDVI-assumed zero'}
+STATUS = {0: 'excluded water', 1: 'unavailable inputs', 4: 'modelled (including genuine zero)',
+          5: 'unknown classification', STATUS_ASSUMED_ZERO: 'NDVI-assumed zero'}
+CLASSIFICATION_SCHEMA = 'https://stac-extensions.github.io/classification/v1.0.0/schema.json'
+# Static processing extension fields, written to every STAC Item as processing:<key>.
+PROCESSING = {
+    'facility': 'Digital Earth Pacific',
+    'lineage': (
+        'Aboveground carbon density from vegetation height, predicted by a deep learning model from the '
+        f'red, green and blue bands of the DEP Sentinel-2 annual GeoMAD ({GEOMAD_COLLECTION} {SUPPORTED_VERSION}) '
+        'and converted with the height-to-carbon equation of Asner et al. (2016). Estimates are limited to '
+        f'ESA WorldCover 2021 land classes, and land with NDVI below {NDVI_CUTOFF:g} is assigned zero. '
+        'Pixels outside WorldCover coverage are NoData.'
+    ),
+}
 
 
 def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, stac_creator, stac_writer,
@@ -78,27 +90,23 @@ def tile_sources(plan, year, items):
 
 def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, model_uri, model_sha256):
     """Create and validate the annual STAC Item for the written COGs."""
-    source_ids = sorted(item.id for item in source_items)
     footprint = orient_polygons(plan['tile'].extent.to_crs('EPSG:4326', wrapdateline=True).geom)
     # Sets the annual start and end, and the mid-year datetime that catalogues sort and filter on.
     set_stac_properties(data, data, period=f'{year:04d}')
-    data.attrs['stac_properties'] |= {
-        'agc:tile_id': plan['tile_id'],
-        'agc:scope': 'Processed tile pixels; unprocessed pixels are NoData',
-        'agc:source_version': SUPPORTED_VERSION,
-        'agc:model_uri': model_uri,
-        'agc:model_sha256': model_sha256,
-        'agc:statuses': STATUS,
-    }
+    data.attrs['stac_properties']['agc:model'] = {'href': model_uri, 'sha256': model_sha256}
     data.attrs['stac_geometry'] = mapping(footprint)
-    # Link to the official catalogue entry for each GeoMAD source.
-    data.attrs['stac_derived_from'] = [f'{GEOMAD_ITEMS_URL}/{item_id}' for item_id in source_ids]
+    # dep-tools writes the GeoMAD source Items beside the outputs as a source-items asset.
+    set_derived_from(source_items, data)
     item = stac_creator.process(data, tile_index)
     # Keep the bounding box narrow when the tile crosses 180° longitude.
     item.bbox = antimeridian.bbox(footprint)
     for name, asset in item.assets.items():
         for band in asset.extra_fields.get('raster:bands', []):
             band['unit'] = UNITS[name]
+    item.assets['status'].extra_fields['classification:classes'] = [
+        {'value': value, 'description': description} for value, description in STATUS.items()
+    ]
+    item.stac_extensions.append(CLASSIFICATION_SCHEMA)
     json.dumps(item.to_dict(), allow_nan=False)
     item.validate()
     return item
