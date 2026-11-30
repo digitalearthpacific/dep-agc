@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
+import traceback
 from typing import Annotated
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
@@ -213,7 +214,8 @@ def main(
             print(item_uri, flush=True)
             logger.info('Delivered tile %s for %d', tile_id, observation_year)
     except (APIError, BadZipFile, BotoCoreError, ClientError, OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
-        typer.echo(f'{type(exc).__name__}: {exc}', err=True)
+        # The traceback ends with the error line and shows where a pod failed.
+        typer.echo(traceback.format_exc(), err=True)
         raise typer.Exit(code=1) from exc
 
 

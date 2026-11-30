@@ -181,7 +181,15 @@ def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir):
         del geomad[band]
     # The loader uses rioxarray accessors, which can retain arrays in reference cycles.
     gc.collect()
-    height = infer_height(model_dir, rgb)
+    # Carbon only reads height at modelled pixels, so inference can skip the rest.
+    cover, available = worldcover
+    core = buffered_tile.overlap_roi(tile)
+    needed = np.zeros(buffered_tile.shape, bool)
+    needed[core] = modelled_pixels(
+        available & np.isin(cover, WORLDCOVER_LAND_CLASSES),
+        arrays['rgb_valid'][core], arrays['ndvi'][core], arrays['ndvi_valid'][core],
+    )
+    height = infer_height(model_dir, rgb, needed)
     del rgb
     validate_height(height, buffered_tile, arrays['rgb_valid'])
     return tile_products(tile, buffered_tile, arrays, height, worldcover)
@@ -247,33 +255,53 @@ def calculate_ndvi(red, nir, red_valid, nir_valid):
     return stored, valid
 
 
-def infer_height(model_dir, rgb):
-    """Predict float32 heights on the buffered RGB grid."""
+def modelled_pixels(land, height_valid, ndvi, ndvi_valid):
+    """Return the pixels whose carbon is calculated from modelled height."""
+    return land & height_valid & ndvi_valid & (ndvi >= NDVI_CUTOFF)
+
+
+def infer_height(model_dir, rgb, needed=None):
+    """Predict float32 heights on the buffered RGB grid.
+
+    Patches that would only fill pixels outside ``needed`` are skipped and left at zero.
+    """
     # Patch stitching follows DEP Veg. The original inference reference is Geoneon's
     # segmentation-inference at revision d0875749fd42a6811c74271d88ced4e5dbf28af7.
     from lightning import Fabric
     import torch
     from torch.utils.data import DataLoader, Dataset
     from torchvision.transforms import Normalize, ToTensor
-    from tqdm import tqdm
 
     class PatchDataset(Dataset):
-        def __init__(self, rgb, size, stride):
+        def __init__(self, rgb, needed, size, stride):
             self.rgb = rgb
             self.size = size
             self.stride = stride
-            height, width = rgb.shape[-2:]
+            self.shape = height, width = rgb.shape[-2:]
             if not 0 < stride < size <= min(height, width) or (size - stride) % 2:
                 raise ValueError('RGB dimensions, patch size or stride do not support centred stitching')
             rows = [*range(0, height - size, stride), height - size]
             cols = [*range(0, width - size, stride), width - size]
+            self.candidates = len(rows) * len(cols)
             self.to_tensor = ToTensor()
             self.normalize = Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
-            # An empty patch has no valid RGB in any part of its output.
-            self.origins = [
-                (row, col) for row, col in product(rows, cols)
-                if rgb[:, row:row + size, col:col + size].any()
-            ]
+            # Skip a patch when stitching would keep none of the pixels that need a height.
+            self.origins = []
+            for row, col in product(rows, cols):
+                kept_rows, kept_cols = self.kept(row, col)
+                if needed[row + kept_rows.start:row + kept_rows.stop,
+                          col + kept_cols.start:col + kept_cols.stop].any():
+                    self.origins.append((row, col))
+
+        def kept(self, row, col):
+            """Return the part of a patch that stitching keeps, relative to the patch."""
+            # Stitch patch centres to favour predictions with surrounding context.
+            # Keep the outer margins to fill the buffered grid.
+            height, width = self.shape
+            margin = (self.size - self.stride) // 2
+            centre_end = margin + self.stride
+            return (slice(0 if row == 0 else margin, self.size if row + self.size == height else centre_end),
+                    slice(0 if col == 0 else margin, self.size if col + self.size == width else centre_end))
 
         def __len__(self):
             return len(self.origins)
@@ -292,32 +320,31 @@ def infer_height(model_dir, rgb):
 
     fabric = Fabric(accelerator='gpu', devices=[0], strategy='auto', precision='32-true')
     fabric.launch()
-    logging.getLogger(__name__).info('Running height inference on %s', fabric.device)
     model = fabric.setup(torch.jit.load(model_dir/MODEL_WEIGHTS))
 
-    patches = PatchDataset(rgb, patch_size, stride=64)
+    # Prepared RGB encodes unavailable pixels as zero in all three channels.
+    available = rgb.any(axis=0)
+    patches = PatchDataset(rgb, available if needed is None else needed & available, patch_size, stride=64)
     batches = DataLoader(patches, batch_size=1, num_workers=0)
     batches = fabric.setup_dataloaders(batches)
-    height, width = rgb.shape[-2:]
-    result = torch.zeros((height, width), dtype=torch.float32)
-    margin = (patch_size - patches.stride) // 2
-    centre_end = margin + patches.stride
+    log = logging.getLogger(__name__)
+    log.info('Running height inference on %s for %d of %d patches',
+             fabric.device, len(patches), patches.candidates)
+    result = torch.zeros(patches.shape, dtype=torch.float32)
     model.eval()
     with torch.no_grad():
-        for inputs, (rows, cols) in tqdm(batches, desc='Height patches'):
+        for done, (inputs, (rows, cols)) in enumerate(batches, 1):
             values = (model(inputs.to(fabric.device)).cpu()[:, channels - 1] * 60).clamp(min=1) - 1
             for patch, row, col in zip(values, rows.tolist(), cols.tolist(), strict=True):
-                # Stitch patch centres to favour predictions with surrounding context.
-                # Keep the outer margins to fill the buffered grid.
-                top = 0 if row == 0 else margin
-                left = 0 if col == 0 else margin
-                bottom = patch_size if row + patch_size == height else centre_end
-                right = patch_size if col + patch_size == width else centre_end
-                result[row + top:row + bottom, col + left:col + right] = patch[top:bottom, left:right]
+                kept_rows, kept_cols = patches.kept(row, col)
+                result[row + kept_rows.start:row + kept_rows.stop,
+                       col + kept_cols.start:col + kept_cols.stop] = patch[kept_rows, kept_cols]
+            # One line per report, so pod logs show progress without a terminal.
+            if done % 500 == 0 or done == len(batches):
+                log.info('Height inference: %d of %d batches', done, len(batches))
 
-    # Prepared RGB encodes unavailable pixels as zero in all three channels.
     height_values = result.numpy()
-    height_values[~rgb.any(axis=0)] = 0
+    height_values[~available] = 0
     return height_values
 
 
@@ -358,7 +385,7 @@ def carbon_and_status(land, height, height_valid, ndvi, ndvi_valid, unknown):
     if any(mask.shape != height.shape or mask.dtype != bool for mask in masks) or ndvi.shape != height.shape:
         raise ValueError('Product support grids/types differ')
     eligible = land & height_valid & ndvi_valid
-    modelled = eligible & (ndvi >= NDVI_CUTOFF)
+    modelled = modelled_pixels(land, height_valid, ndvi, ndvi_valid)
     # Assume zero carbon below the cutoff where the inputs support an estimate.
     # Missing inputs leave carbon masked as NoData.
     assumed_zero = eligible & (ndvi < NDVI_CUTOFF)
