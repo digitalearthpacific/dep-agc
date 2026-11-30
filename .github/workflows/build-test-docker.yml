@@ -2,27 +2,28 @@ name: Test and build AGC
 
 on:
   pull_request:
-    branches: [main]
   push:
-    branches: [main]
+    branches:
+      - main
   release:
-    types: [created]
+    types:
+      - published
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
 
 permissions:
   contents: read
 
-env:
-  IMAGE: ghcr.io/digitalearthpacific/dep-agc
-  TAG: ${{ github.event.release.tag_name || format('ci-{0}', github.sha) }}
-
 jobs:
   check:
     name: Build image and run GIS checks
-    # Fork releases run the checks without publishing.
+    # Fork pushes and published releases run the checks without publishing.
     if: >-
       github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      (github.event_name == 'release' && github.repository != 'digitalearthpacific/dep-agc')
+      ((github.event_name == 'push' || github.event_name == 'release') &&
+       github.repository != 'digitalearthpacific/dep-agc')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -30,6 +31,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0 # full history and tags, for git describe
+
+      - &version
+        name: Get version number for tagging the image
+        id: version
+        run: |
+          echo "VERSION=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
       - &setup_buildx
         uses: docker/setup-buildx-action@v3.11.1
@@ -44,9 +53,9 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}
           build-args: |
-            DOCKER_IMAGE=${{ env.IMAGE }}:${{ env.TAG }}
+            DOCKER_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}
             COMMIT=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/digitalearthpacific/dep-agc
@@ -55,7 +64,7 @@ jobs:
       - &checks
         name: Run smoke checks and GIS tests
         env:
-          REF: ${{ env.IMAGE }}:${{ env.TAG }}
+          REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}
         run: |
           set -euo pipefail
           # Temporary storage is for library caches and fixtures in the read-only container.
@@ -74,8 +83,10 @@ jobs:
             --entrypoint /opt/venv/bin/python "$REF" -B -m unittest discover -s tests
 
   publish:
-    name: Build, check and publish release image
-    if: github.event_name == 'release' && github.repository == 'digitalearthpacific/dep-agc'
+    name: Build, check and publish image
+    if: >-
+      github.repository == 'digitalearthpacific/dep-agc' &&
+      (github.event_name == 'push' || github.event_name == 'release')
     permissions:
       contents: read
       packages: write
@@ -83,6 +94,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - *checkout
+      - *version
       - *setup_buildx
       - *build
       - *checks
@@ -90,15 +102,18 @@ jobs:
       - name: Log in to GHCR
         uses: docker/login-action@v3.4.0
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the checked image
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          TAG: ${{ steps.version.outputs.VERSION }}
         run: |
           set -euo pipefail
-          docker tag "$IMAGE:$TAG" "$IMAGE:latest"
           docker push "$IMAGE:$TAG"
           if [[ "$TAG" != latest ]]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:latest"
             docker push "$IMAGE:latest"
           fi
