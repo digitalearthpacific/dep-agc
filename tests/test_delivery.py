@@ -241,6 +241,7 @@ class DeliveryTests(unittest.TestCase):
                          f'{COLLECTION_ROOT}/dep_s2_agc')
         self.assertEqual(item.properties['start_datetime'], '2024-01-01T00:00:00Z')
         self.assertEqual(item.properties['end_datetime'], '2024-12-31T23:59:59Z')
+        self.assertEqual(document['properties']['datetime'], '2024-07-02T00:00:00Z')
         self.assertEqual(item.properties['agc:model_uri'], MODEL_ZIP_URI)
         self.assertEqual(item.properties['agc:model_sha256'], self.model_sha256)
         self.assertEqual(set(item.assets), {'carbon', 'status'})

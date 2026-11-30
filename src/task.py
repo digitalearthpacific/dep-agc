@@ -4,6 +4,7 @@ import json
 from math import isnan
 
 import antimeridian
+from dep_tools.stac_utils import set_stac_properties
 import rasterio
 from shapely import orient_polygons
 from shapely.geometry import box, mapping
@@ -79,10 +80,10 @@ def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, m
     """Create and validate the annual STAC Item for the written COGs."""
     source_ids = sorted(item.id for item in source_items)
     footprint = orient_polygons(plan['tile'].extent.to_crs('EPSG:4326', wrapdateline=True).geom)
-    start = f'{year:04d}-01-01T00:00:00Z'
-    end = f'{year:04d}-12-31T23:59:59Z'
-    data.attrs['stac_properties'] = {
-        'start_datetime': start, 'end_datetime': end, 'agc:tile_id': plan['tile_id'],
+    # Sets the annual start and end, and the mid-year datetime that catalogues sort and filter on.
+    set_stac_properties(data, data, period=f'{year:04d}')
+    data.attrs['stac_properties'] |= {
+        'agc:tile_id': plan['tile_id'],
         'agc:scope': 'Processed tile pixels; unprocessed pixels are NoData',
         'agc:source_version': SUPPORTED_VERSION,
         'agc:model_uri': model_uri,
@@ -95,8 +96,6 @@ def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, m
     item = stac_creator.process(data, tile_index)
     # Keep the bounding box narrow when the tile crosses 180° longitude.
     item.bbox = antimeridian.bbox(footprint)
-    item.datetime = None
-    item.properties.update(datetime=None, start_datetime=start, end_datetime=end)
     for name, asset in item.assets.items():
         for band in asset.extra_fields.get('raster:bands', []):
             band['unit'] = UNITS[name]
