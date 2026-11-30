@@ -29,7 +29,7 @@ from pystac_client.stac_api_io import StacApiIO
 import requests
 import typer
 
-from src.task import run_tile
+from src.task import PROCESSING, run_tile
 from src.utils import (
     DEP_STAC_URL, GEOMAD_COLLECTION, GEOMAD_NODATA, MODEL_BUFFER, MODEL_WEIGHTS,
     parse_years, prepare_worldcover, process_tile,
@@ -202,7 +202,7 @@ def main(
                                     blocksize=512, overview_levels=[2, 4, 8], overview_resampling='nearest',
                                     compress='deflate', num_threads=1)
             stac_creator = StacCreator(itempath, collection_url_root=collection_url_root, with_raster=True,
-                                       set_geometry_from_input=True)
+                                       set_geometry_from_input=True, processing=PROCESSING)
             stac_writer = AwsStacWriter(itempath, client=client,
                                         s3_dump_kwargs={} if overwrite else {'IfNoneMatch': '*'})
 
