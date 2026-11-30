@@ -340,8 +340,10 @@ def infer_height(model_dir, rgb, needed=None):
                 result[row + kept_rows.start:row + kept_rows.stop,
                        col + kept_cols.start:col + kept_cols.stop] = patch[kept_rows, kept_cols]
             # One line per report, so pod logs show progress without a terminal.
-            if done % 500 == 0 or done == len(batches):
+            if done % 500 == 0:
                 log.info('Height inference: %d of %d batches', done, len(batches))
+    log.info('Finished height inference: ran %d and skipped %d of %d patches',
+             len(patches), patches.candidates - len(patches), patches.candidates)
 
     height_values = result.numpy()
     height_values[~available] = 0
