@@ -89,3 +89,16 @@ class ProductTests(unittest.TestCase):
             expected[rgb[0] == 0] = 0
             self.assertEqual(height.dtype, np.float32)
             np.testing.assert_array_equal(height, expected)
+
+            # Only the patch whose kept centre holds the needed pixel runs.
+            model.reset_mock()
+            patch_numbers = iter(range(1))
+            needed = np.zeros(rgb.shape[1:], bool)
+            needed[100, 100] = True
+            with patch('lightning.Fabric', return_value=fabric), patch('torch.jit.load', return_value=model):
+                height = infer_height(root, rgb, needed)
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual(height[100, 100], np.float32((36 / 64 + 36 / 128) * 60 - 1))
+            kept = np.zeros_like(needed)
+            kept[96:, 96:160] = True
+            self.assertFalse(height[~kept].any())
