@@ -33,7 +33,6 @@ GEOMAD_REFLECTANCE_SCALE = 0.0001
 GEOMAD_NODATA = {'red': 0, 'green': 0, 'blue': 0, 'nir': 0, 'count': 9999}
 DEP_STAC_URL = 'https://stac.digitalearthpacific.org'
 GEOMAD_COLLECTION = 'dep_s2_geomad'
-GEOMAD_ITEMS_URL = f'{DEP_STAC_URL}/collections/{GEOMAD_COLLECTION}/items'
 GEOMAD_ASSET_PREFIX = (
     f"https://dep-public-data.s3.us-west-2.amazonaws.com/{GEOMAD_COLLECTION}/{SUPPORTED_VERSION.replace('.', '-')}/"
 )
