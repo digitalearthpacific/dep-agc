@@ -15,17 +15,19 @@ from zipfile import ZipFile
 from botocore.exceptions import ClientError
 from dep_tools.grids import PACIFIC_GRID_10
 import numpy as np
+from obstore.store import LocalStore
 from odc.geo.xr import wrap_xr
 import pystac
 import rasterio
 from rio_cogeo.cogeo import cog_validate
-from shapely.geometry import box, shape
+import rustac
+from shapely.geometry import box, mapping, shape
 from typer import Typer
 from typer.testing import CliRunner
 import xarray as xr
 
 from src.run_task import main
-from src.utils import GEOMAD_ITEMS_URL, MODEL_BUFFER, STATUS_NODATA
+from src.utils import MODEL_BUFFER, STATUS_NODATA
 
 
 TILE = '075_025'
@@ -48,7 +50,8 @@ COMMAND.command()(main)
 def keys(tile_id, year):
     col, row = tile_id.split('_')
     stem = f'dep_s2_agc/0-1-0/{col}/{row}/{year}/dep_s2_agc_{tile_id}_{year}'
-    return {'carbon': f'{stem}_carbon.tif', 'status': f'{stem}_status.tif', 'item': f'{stem}.stac-item.json'}
+    return {'carbon': f'{stem}_carbon.tif', 'status': f'{stem}_status.tif',
+            'source-items': f'{stem}_source-items.parquet', 'item': f'{stem}.stac-item.json'}
 
 
 def model_zip_response(entries):
@@ -75,7 +78,7 @@ def geomad_results(*, bbox, collections, datetime, only=None):
             if not query.intersects(footprint):
                 continue
             item = pystac.Item(
-                item_id, None, None, None, collection=collections[0],
+                item_id, mapping(footprint), list(footprint.bounds), None, collection=collections[0],
                 properties={'start_datetime': f'{year}-01-01T00:00:00Z', 'end_datetime': f'{year}-12-31T23:59:59Z',
                             'proj:bbox': list(tile.boundingbox.bbox)},
             )
@@ -110,6 +113,10 @@ class DeliveryTests(unittest.TestCase):
         session = self.enterContext(patch('src.run_task.boto3.Session'))
         session.return_value.client.return_value = self.client
         self.enterContext(patch('dep_tools.namers.get_s3_bucket_region', return_value=BUCKET_REGION))
+        self.enterContext(patch('dep_tools.stac_utils.get_s3_bucket_region', return_value=BUCKET_REGION))
+        # dep-tools writes the source Items through obstore, so point that at the local store too.
+        self.enterContext(patch('dep_tools.geoparquet.s3_store',
+                                side_effect=lambda bucket, region: LocalStore(self.store, mkdir=True)))
         self.download = self.enterContext(patch('src.run_task.requests.get'))
         response = model_zip_response(MODEL_DATA | {'README.txt': b'unused'})
         self.model_sha256 = sha256(b''.join(response.iter_content.return_value)).hexdigest()
@@ -242,9 +249,13 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(item.properties['start_datetime'], '2024-01-01T00:00:00Z')
         self.assertEqual(item.properties['end_datetime'], '2024-12-31T23:59:59Z')
         self.assertEqual(document['properties']['datetime'], '2024-07-02T00:00:00Z')
-        self.assertEqual(item.properties['agc:model_uri'], MODEL_ZIP_URI)
-        self.assertEqual(item.properties['agc:model_sha256'], self.model_sha256)
-        self.assertEqual(set(item.assets), {'carbon', 'status'})
+        self.assertEqual(item.properties['agc:model'], {'href': MODEL_ZIP_URI, 'sha256': self.model_sha256})
+        self.assertEqual(item.properties['processing:facility'], 'Digital Earth Pacific')
+        self.assertIn('dep_s2_geomad 0.4.0', item.properties['processing:lineage'])
+        self.assertEqual({name for name in item.properties if name.startswith('agc:')}, {'agc:model'})
+        self.assertEqual(set(item.assets), {'carbon', 'status', 'source-items'})
+        self.assertEqual([entry['value'] for entry in item.assets['status'].extra_fields['classification:classes']],
+                         [0, 1, 4, 5, 7])
         self.assertEqual(set(path.parent.iterdir()), {self.store/key for key in paths.values()})
         self.assertEqual(item.assets['carbon'].extra_fields['raster:bands'][0]['nodata'], 'nan')
         self.assertEqual(item.assets['status'].extra_fields['raster:bands'][0]['nodata'], STATUS_NODATA)
@@ -252,15 +263,17 @@ class DeliveryTests(unittest.TestCase):
         col, row = map(int, tile_id.split('_'))
         sources = [f'dep_s2_geomad_{x:03d}_{y:03d}_2024'
                    for x in range(col-1, col+2) for y in range(row-1, row+2)]
-        self.assertEqual([link.get_href() for link in item.get_links('derived_from')],
-                         [f'{GEOMAD_ITEMS_URL}/{source}' for source in sources])
+        self.assertEqual(item.assets['source-items'].href, HTTPS_PREFIX + paths['source-items'])
+        recorded = rustac.read_sync(str(self.store/paths['source-items']))['features']
+        self.assertEqual(sorted(source['id'] for source in recorded), sources)
         footprint = shape(item.geometry)
         self.assertTrue(footprint.is_valid)
         self.assertEqual(footprint.geom_type, 'MultiPolygon' if tile_id == '066_025' else 'Polygon')
 
         grid = PACIFIC_GRID_10[col, row].zoom_out(150)
         expected, valid = fixture_values()
-        for name, asset in item.assets.items():
+        for name in expected:
+            asset = item.assets[name]
             with self.subTest(asset=name):
                 target = self.store/paths[name]
                 self.assertEqual(asset.href, HTTPS_PREFIX + paths[name])
@@ -308,7 +321,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + first['item']])
         self.assertTrue(all((self.store/key).is_file() for key in first.values()))
         self.assertFalse((self.store/failing['item']).exists())
-        self.assertEqual([key for key, _ in self.writes], [*first.values(), failing['carbon'], failing['status']])
+        self.assertEqual([key for key, _ in self.writes], [first['carbon'], first['status'], first['item'], failing['carbon'], failing['status']])
 
     def test_invalid_model_zip_stops_before_output(self):
         for label, response in (

@@ -45,12 +45,20 @@ a complete cache entry prepopulated in each pod's `models/`.
 
 Each processed year produces two Cloud Optimized GeoTIFFs, `carbon` and `status`, beside
 the year-qualified STAC Item. The command prints each published Item's HTTPS URL.
-The Item records the model ZIP's stable HTTPS URL in `agc:model_uri` and the
-archive checksum in `agc:model_sha256`. The URL excludes signing credentials
-and fragments and preserves an S3 `versionId` if supplied.
+
+The Item records its provenance the same way as other DEP products:
+
+- `processing:software`, `processing:version` and a `processing-software` link
+  identify the image and commit, and `processing:lineage` describes the method.
+- A `source-items` asset holds the GeoMAD Items the tile was made from, as
+  stac-geoparquet.
+- `agc:model` holds the model ZIP's stable HTTPS URL (`href`) and the archive
+  checksum (`sha256`). The URL excludes signing credentials and fragments and
+  preserves an S3 `versionId` if supplied.
 
 The `carbon` raster reports tonnes of carbon per hectare. The `status` raster
-records these codes where WorldCover is available.
+records these codes where WorldCover is available. The Item lists them on the
+`status` asset as `classification:classes`.
 
 | Code | Meaning |
 | --- | --- |
