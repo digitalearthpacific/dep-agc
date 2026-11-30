@@ -3,8 +3,7 @@
 import json
 from math import isnan
 
-import antimeridian
-from dep_tools.stac_utils import set_derived_from, set_stac_properties
+from dep_tools.stac_utils import set_stac_properties
 import rasterio
 from shapely import orient_polygons
 from shapely.geometry import box, mapping
@@ -95,11 +94,9 @@ def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, m
     set_stac_properties(data, data, period=f'{year:04d}')
     data.attrs['stac_properties']['agc:model'] = {'href': model_uri, 'sha256': model_sha256}
     data.attrs['stac_geometry'] = mapping(footprint)
-    # dep-tools writes the GeoMAD source Items beside the outputs as a source-items asset.
-    set_derived_from(source_items, data)
-    item = stac_creator.process(data, tile_index)
-    # Keep the bounding box narrow when the tile crosses 180° longitude.
-    item.bbox = antimeridian.bbox(footprint)
+    # dep-tools writes the GeoMAD source Items beside the outputs as a source-items asset,
+    # and keeps the bounding box narrow when the tile crosses 180° longitude.
+    item = stac_creator.process(data, tile_index, source_items=source_items)
     for name, asset in item.assets.items():
         for band in asset.extra_fields.get('raster:bands', []):
             band['unit'] = UNITS[name]

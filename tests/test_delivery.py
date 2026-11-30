@@ -115,8 +115,8 @@ class DeliveryTests(unittest.TestCase):
         self.enterContext(patch('dep_tools.namers.get_s3_bucket_region', return_value=BUCKET_REGION))
         self.enterContext(patch('dep_tools.stac_utils.get_s3_bucket_region', return_value=BUCKET_REGION))
         # dep-tools writes the source Items through obstore, so point that at the local store too.
-        self.enterContext(patch('dep_tools.geoparquet.s3_store',
-                                side_effect=lambda bucket, region: LocalStore(self.store, mkdir=True)))
+        self.enterContext(patch('dep_tools.stac_utils.s3_store',
+                                side_effect=lambda bucket, region, **_: LocalStore(self.store, mkdir=True)))
         self.download = self.enterContext(patch('src.run_task.requests.get'))
         response = model_zip_response(MODEL_DATA | {'README.txt': b'unused'})
         self.model_sha256 = sha256(b''.join(response.iter_content.return_value)).hexdigest()
@@ -269,6 +269,8 @@ class DeliveryTests(unittest.TestCase):
         footprint = shape(item.geometry)
         self.assertTrue(footprint.is_valid)
         self.assertEqual(footprint.geom_type, 'MultiPolygon' if tile_id == '066_025' else 'Polygon')
+        # The bounding box stays narrow at the antimeridian, where west is greater than east.
+        self.assertLess(item.bbox[2] - item.bbox[0], 1)
 
         grid = PACIFIC_GRID_10[col, row].zoom_out(150)
         expected, valid = fixture_values()
