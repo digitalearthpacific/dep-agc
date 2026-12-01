@@ -65,7 +65,7 @@ def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, sta
 
 
 def tile_sources(plan, year, items):
-    """Keep overlapping GeoMAD Items in search order and require full buffered coverage."""
+    """Keep GeoMAD context in search order and require coverage of the output tile."""
     if not items:
         raise ValueError(f'No annual GeoMAD Items for tile {plan["tile_id"]} in {year}')
     seen = set()
@@ -81,9 +81,10 @@ def tile_sources(plan, year, items):
         bounds = box(*item.properties['proj:bbox'])
         if context.intersection(bounds).area > 0:
             selected.append((item, bounds))
-    # The loader can fill a gap with NoData, so check that the imagery covers the full buffer.
-    if context.difference(unary_union([bounds for _, bounds in selected])).area > 1:
-        raise ValueError('Annual GeoMAD Items do not cover the full buffered tile')
+    # OdcLoader fills any uncovered buffer pixels with NoData.
+    output = box(*plan['tile'].boundingbox.bbox)
+    if output.difference(unary_union([bounds for _, bounds in selected])).area > 1:
+        raise ValueError('Annual GeoMAD Items do not cover the full output tile')
     return [item for item, _ in selected]
 
 
