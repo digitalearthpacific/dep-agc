@@ -19,6 +19,7 @@ from obstore.store import LocalStore
 from odc.geo.xr import wrap_xr
 import pystac
 import rasterio
+from rasterio.enums import ColorInterp
 from rio_cogeo.cogeo import cog_validate
 import rustac
 from shapely.geometry import box, mapping, shape
@@ -51,7 +52,8 @@ def keys(tile_id, year):
     col, row = tile_id.split('_')
     stem = f'dep_s2_agc/0-1-0/{col}/{row}/{year}/dep_s2_agc_{tile_id}_{year}'
     return {'carbon': f'{stem}_carbon.tif', 'status': f'{stem}_status.tif',
-            'source-items': f'{stem}_source-items.parquet', 'item': f'{stem}.stac-item.json'}
+            'visual': f'{stem}_visual.tif', 'source-items': f'{stem}_source-items.parquet',
+            'item': f'{stem}.stac-item.json'}
 
 
 def model_zip_response(entries):
@@ -183,7 +185,7 @@ class DeliveryTests(unittest.TestCase):
 
     def expected_writes(self, tile_id, year, item_condition='*'):
         paths = keys(tile_id, year)
-        return [(paths['carbon'], None), (paths['status'], None), (paths['item'], item_condition)]
+        return [(paths[name], None) for name in ('carbon', 'status', 'visual')] + [(paths['item'], item_condition)]
 
     def test_annual_delivery_writes_cogs_and_stac_and_reuses_model(self):
         tag, commit = 'dep-agc:provenance-test', 'a' * 40
@@ -254,7 +256,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(item.properties['processing:facility'], 'Digital Earth Pacific')
         self.assertIn('dep_s2_geomad 0.4.0', item.properties['processing:lineage'])
         self.assertEqual({name for name in item.properties if name.startswith('agc:')}, {'agc:model'})
-        self.assertEqual(set(item.assets), {'carbon', 'status', 'source-items'})
+        self.assertEqual(set(item.assets), {'carbon', 'status', 'visual', 'source-items'})
         self.assertEqual([entry['value'] for entry in item.assets['status'].extra_fields['classification:classes']],
                          [0, 1, 4, 5, 7])
         self.assertEqual(set(path.parent.iterdir()), {self.store/key for key in paths.values()})
@@ -275,17 +277,24 @@ class DeliveryTests(unittest.TestCase):
 
         grid = PACIFIC_GRID_10[col, row].zoom_out(150)
         expected, valid = fixture_values()
-        for name in expected:
+        for name in ('carbon', 'status', 'visual'):
             asset = item.assets[name]
             with self.subTest(asset=name):
                 target = self.store/paths[name]
                 self.assertEqual(asset.href, HTTPS_PREFIX + paths[name])
-                self.assertEqual(asset.roles, ['data'])
+                self.assertEqual(asset.roles, ['visual'] if name == 'visual' else ['data'])
                 self.assertTrue(cog_validate(target, strict=True, quiet=True)[0])
                 with rasterio.open(target) as cog:
                     self.assertEqual((cog.crs.to_epsg(), cog.transform, cog.shape),
                                      (3832, grid.transform, tuple(grid.shape)))
                     self.assertEqual(cog.overviews(1), [2, 4, 8])
+                    if name == 'visual':
+                        self.assertEqual(cog.colorinterp, (ColorInterp.red, ColorInterp.green,
+                                                           ColorInterp.blue, ColorInterp.alpha))
+                        rgba = cog.read()
+                        np.testing.assert_array_equal(rgba[3], np.where(valid, 255, 0))
+                        np.testing.assert_array_equal(rgba[:, 0, 0], [0, 0, 0, 255])
+                        continue
                     if name == 'carbon':
                         self.assertTrue(np.isnan(cog.nodata))
                     else:
@@ -324,7 +333,9 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + first['item']])
         self.assertTrue(all((self.store/key).is_file() for key in first.values()))
         self.assertFalse((self.store/failing['item']).exists())
-        self.assertEqual([key for key, _ in self.writes], [first['carbon'], first['status'], first['item'], failing['carbon'], failing['status']])
+        self.assertEqual([key for key, _ in self.writes],
+                         [first['carbon'], first['status'], first['visual'], first['item'],
+                          failing['carbon'], failing['status']])
 
     def test_invalid_model_zip_stops_before_output(self):
         for label, response in (

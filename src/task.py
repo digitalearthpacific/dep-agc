@@ -57,8 +57,9 @@ def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, sta
             if (layer.dims != tile.dimensions or layer.odc.geobox != tile
                     or layer.dtype != dtype or not valid_nodata):
                 raise ValueError(f'Invalid tile grid or encoding for {name}')
-        # Upload both rasters before publishing the STAC Item that links to them.
-        if len(writer.write(data, tile_index)) != len(UNITS):
+        data['visual'] = data.odc.to_rgba(bands=('carbon', 'carbon', 'carbon'), vmin=0, vmax=300)
+        # Upload all rasters before publishing the STAC Item that links to them.
+        if len(writer.write(data, tile_index)) != len(data.data_vars):
             raise ValueError('Expected one COG for each tile raster')
         item = create_tile_item(data, plan, year, sources, tile_index, stac_creator, model_uri, model_sha256)
         return stac_writer.write(item, tile_index)
@@ -98,9 +99,9 @@ def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, m
     # dep-tools writes the GeoMAD source Items beside the outputs as a source-items asset,
     # and keeps the bounding box narrow when the tile crosses 180° longitude.
     item = stac_creator.process(data, tile_index, source_items=source_items)
-    for name, asset in item.assets.items():
-        for band in asset.extra_fields.get('raster:bands', []):
-            band['unit'] = UNITS[name]
+    for name, unit in UNITS.items():
+        for band in item.assets[name].extra_fields.get('raster:bands', []):
+            band['unit'] = unit
     item.assets['status'].extra_fields['classification:classes'] = [
         {'value': value, 'description': description} for value, description in STATUS.items()
     ]

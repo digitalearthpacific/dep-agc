@@ -202,11 +202,12 @@ def main(
                                     blocksize=512, overview_levels=[2, 4, 8], overview_resampling='nearest',
                                     compress='deflate', num_threads=1)
             stac_creator = StacCreator(itempath, collection_url_root=collection_url_root, with_raster=True,
+                                       asset_overrides={'visual': {'roles': ['visual'], 'title': 'Carbon preview'}},
                                        set_geometry_from_input=True, processing=PROCESSING)
             stac_writer = AwsStacWriter(itempath, client=client,
                                         s3_dump_kwargs={} if overwrite else {'IfNoneMatch': '*'})
 
-            # Validate the worker rasters and publish the Item after both COG writes.
+            # Validate the worker rasters and publish the Item after all COG writes.
             item_uri = run_tile(plan, observation_year,
                                 searcher=searcher, loader=loader, worldcover=worldcover,
                                 processor=processor, writer=writer, stac_creator=stac_creator, stac_writer=stac_writer,

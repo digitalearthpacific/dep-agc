@@ -43,8 +43,9 @@ a complete cache entry prepopulated in each pod's `models/`.
 
 ## Outputs
 
-Each processed year produces two Cloud Optimized GeoTIFFs, `carbon` and `status`, beside
-the year-qualified STAC Item. The command prints each published Item's HTTPS URL.
+Each processed year produces three Cloud Optimized GeoTIFFs, `carbon`, `status`,
+and `visual`, beside the year-qualified STAC Item.
+The command prints each published Item's HTTPS URL.
 
 The Item records its provenance the same way as other DEP products:
 
