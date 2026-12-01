@@ -220,11 +220,12 @@ class DeliveryTests(unittest.TestCase):
             ):
                 with self.subTest(tile=tile_id):
                     search.reset_mock()
-                    centre_id = f'dep_s2_geomad_{tile_id}_2024'
-                    search.side_effect = lambda **query: geomad_results(only=centre_id, **query)
+                    col, row = map(int, tile_id.split('_'))
+                    neighbour_id = f'dep_s2_geomad_{col-1:03d}_{row:03d}_2024'
+                    search.side_effect = lambda **query: geomad_results(only=neighbour_id, **query)
                     result = self.invoke('2024', tile_id)
                     self.assertEqual(result.exit_code, 1, result.output)
-                    self.assertIn('Annual GeoMAD Items do not cover the full buffered tile', result.stderr)
+                    self.assertIn('Annual GeoMAD Items do not cover the full output tile', result.stderr)
                     self.assertEqual(search.call_count, len(bounds))
                     for call, expected in zip(search.call_args_list, bounds, strict=True):
                         query = call.kwargs
