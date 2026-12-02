@@ -326,7 +326,7 @@ def infer_height(model_dir, rgb, needed=None):
     patches = PatchDataset(rgb, available if needed is None else needed & available, patch_size, stride=64)
     batches = DataLoader(patches, batch_size=1, num_workers=0)
     batches = fabric.setup_dataloaders(batches)
-    log = logging.getLogger(__name__)
+    log = logging.getLogger('dep-agc.inference')
     log.info('Running height inference on %s for %d of %d patches',
              fabric.device, len(patches), patches.candidates)
     result = torch.zeros(patches.shape, dtype=torch.float32)

@@ -118,8 +118,8 @@ def main(
 ):
     """Produce a DEP aboveground carbon tile."""
     # Send logs to stderr so stdout only shows Item URIs.
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(name)s | %(levelname)s | %(message)s')
-    logging.getLogger('botocore').setLevel(logging.WARNING)
+    logging.basicConfig(level=logging.WARNING, format='%(asctime)s | %(name)s | %(levelname)s | %(message)s')
+    logger.setLevel(logging.INFO)
     try:
         # Check the inputs before connecting to S3 or creating work folders.
         try:
