@@ -16,8 +16,8 @@ from src.utils import DEP_STAC_URL, GEOMAD_COLLECTION
 def country_geometry(code):
     """Return a GADM country outline, simplified to keep the search request small."""
     country = gpd.read_file(f'https://geodata.ucdavis.edu/gadm/gadm4.1/gpkg/gadm41_{code}.gpkg', layer='ADM_ADM_0')
-    # About 100 m, far below the 96 km tile size. Topology is kept so small islands survive.
-    return country.geometry.union_all().simplify(0.001)
+    # About 70 m, far below the 96 km tile size. Topology is kept so small islands survive.
+    return country.geometry.union_all().simplify(0.0015)
 
 
 def main(
