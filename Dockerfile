@@ -3,7 +3,7 @@ FROM nvidia/cuda:12.8.1-base-ubuntu24.04@sha256:e711c99333fdfe8ae1e677b4972be6c5
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      python3.12=3.12.3-1ubuntu0.17 python3.12-venv=3.12.3-1ubuntu0.17 \
+      python3.12 python3.12-venv \
       ca-certificates git libgomp1 \
  && rm -rf /var/lib/apt/lists/* \
  && python3.12 -m venv /opt/venv
