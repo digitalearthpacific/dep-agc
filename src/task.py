@@ -10,7 +10,7 @@ from shapely.geometry import box, mapping
 from shapely.ops import unary_union
 
 from src.utils import (
-    GEOMAD_COLLECTION, NDVI_CUTOFF, STATUS_ASSUMED_ZERO, STATUS_NODATA, SUPPORTED_VERSION, check_geomad_sources,
+    GEOMAD_COLLECTION, NDVI_CUTOFF, STATUS_ASSUMED_ZERO, STATUS_NODATA, check_geomad_sources,
 )
 
 
@@ -18,21 +18,23 @@ UNITS = {'carbon': 't C/ha', 'status': '1'}
 STATUS = {0: 'excluded water', 1: 'unavailable inputs', 4: 'modelled (including genuine zero)',
           5: 'unknown classification', STATUS_ASSUMED_ZERO: 'NDVI-assumed zero'}
 CLASSIFICATION_SCHEMA = 'https://stac-extensions.github.io/classification/v1.0.0/schema.json'
-# Static processing extension fields, written to every STAC Item as processing:<key>.
-PROCESSING = {
-    'facility': 'Digital Earth Pacific',
-    'lineage': (
-        'Aboveground carbon density from vegetation height, predicted by a deep learning model from the '
-        f'red, green and blue bands of the DEP Sentinel-2 annual GeoMAD ({GEOMAD_COLLECTION} {SUPPORTED_VERSION}) '
-        'and converted with the height-to-carbon equation of Asner et al. (2016). Estimates are limited to '
-        f'ESA WorldCover 2021 land classes, and land with NDVI below {NDVI_CUTOFF:g} is assigned zero. '
-        'Pixels outside WorldCover coverage are NoData.'
-    ),
-}
+
+
+def processing_metadata(geomad_version):
+    return {
+        'facility': 'Digital Earth Pacific',
+        'lineage': (
+            'Aboveground carbon density from vegetation height, predicted by a deep learning model from the '
+            f'red, green and blue bands of the DEP Sentinel-2 annual GeoMAD ({GEOMAD_COLLECTION} {geomad_version}) '
+            'and converted with the height-to-carbon equation of Asner et al. (2016). Estimates are limited to '
+            f'ESA WorldCover 2021 land classes, and land with NDVI below {NDVI_CUTOFF:g} is assigned zero. '
+            'Pixels outside WorldCover coverage are NoData.'
+        ),
+    }
 
 
 def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, stac_creator, stac_writer,
-             model_uri, model_sha256):
+             model_uri, model_sha256, geomad_source):
     """Load imagery, run the processor, and deliver one tile for a validated year."""
     tile = plan['tile']
     tile_index = tuple(map(int, plan['tile_id'].split('_')))
@@ -43,7 +45,7 @@ def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, sta
     # Read the remote rasters without looking for extra files beside them.
     with rasterio.Env(GDAL_PAM_ENABLED='NO', PROJ_NETWORK='OFF', GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR',
                       GDAL_HTTP_CONNECTTIMEOUT='10', GDAL_HTTP_TIMEOUT='60', GDAL_HTTP_MULTIRANGE='NO'):
-        check_geomad_sources(sources, year)
+        check_geomad_sources(sources, year, geomad_source)
         cover = worldcover()
         geomad = loader.load(sources, target)
         # Use GeoMAD and WorldCover to estimate height and produce carbon and status.

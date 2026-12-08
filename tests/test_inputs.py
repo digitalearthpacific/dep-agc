@@ -15,26 +15,24 @@ import rasterio
 from rasterio.windows import Window
 from shapely.geometry import mapping
 
-from src.utils import GEOMAD_NODATA, SUPPORTED_VERSION, align_worldcover, check_geomad_sources
+from src.utils import DEFAULT_GEOMAD_SOURCE, GEOMAD_SOURCES, GeoMADVersion, align_worldcover, check_geomad_sources, prepare
 
 
 YEAR = 2024
 
 
-def source_item(col, row):
+def source_item(col, row, source):
     tile = PACIFIC_GRID_10.tile_geobox((col, row))
     key = f'dep_s2_geomad_{col:03d}_{row:03d}_{YEAR}'
-    version_path = SUPPORTED_VERSION.replace('.', '-')
     return dict(id=key, collection='dep_s2_geomad', properties={
         'start_datetime': f'{YEAR}-01-01T00:00:00Z', 'end_datetime': f'{YEAR}-12-31T23:59:59Z',
         'proj:epsg': 3832, 'proj:shape': [9600, 9600],
         'proj:transform': list(tile.transform)[:6], 'proj:bbox': list(tile.boundingbox.bbox),
     }, assets={band: dict(
-        href=(f'https://dep-public-data.s3.us-west-2.amazonaws.com/dep_s2_geomad/'
-              f'{version_path}/{col:03d}/{row:03d}/{YEAR:04d}/{key}_{band}.tif'),
+        href=f'{source.asset_prefix}{col:03d}/{row:03d}/{YEAR:04d}/{key}_{band}.tif',
         **{'raster:bands': [dict(scale=1 if band == 'count' else .0001, offset=0,
                                  nodata=nodata, data_type='uint16')]},
-    ) for band, nodata in GEOMAD_NODATA.items()})
+    ) for band, nodata in source.nodata.items()})
 
 
 def stac_item(fields):
@@ -60,15 +58,15 @@ class InputTests(unittest.TestCase):
             np.testing.assert_array_equal(values, [[0, 10, 0], [0, 255, 0]])
             np.testing.assert_array_equal(mask, [[True, True, False], [False, True, False]])
 
-    def geomad_fixture(self, root):
+    def geomad_fixture(self, root, source=DEFAULT_GEOMAD_SOURCE):
         tile = PACIFIC_GRID_10.tile_geobox((75, 25))
-        src = stac_item(source_item(75, 25))
+        src = stac_item(source_item(75, 25, source))
         footprint = tile.extent.to_crs('EPSG:4326').geom
         src.geometry, src.bbox = mapping(footprint), list(footprint.bounds)
         src.stac_extensions = ['https://stac-extensions.github.io/projection/v1.1.0/schema.json',
                                'https://stac-extensions.github.io/raster/v1.1.0/schema.json']
         window = Window(tile.width - 2, 0, 2, 2)
-        for band, nodata in GEOMAD_NODATA.items():
+        for band, nodata in source.nodata.items():
             with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.open(
                 root/f'{band}.tif', 'w', driver='GTiff', crs=str(tile.crs), transform=tile.transform,
                 width=tile.width, height=tile.height, count=1, dtype='uint16', nodata=nodata,
@@ -118,3 +116,19 @@ class InputTests(unittest.TestCase):
                 np.testing.assert_array_equal(geomad.red.values[0], [[100, 200], [300, 0]])
             with self.assertRaisesRegex(ValueError, r'Unexpected GeoMAD TIFF grid, encoding or mask for .*/red'):
                 check_geomad_sources([src], YEAR)
+
+    def test_beta_count_nodata_is_masked_after_odc_loading(self):
+        source = GEOMAD_SOURCES[GeoMADVersion.BETA]
+        loader = OdcLoader(bands=list(source.nodata), groupby='solar_day', dtype='uint16')
+        root = Path(self.enterContext(TemporaryDirectory()))
+        src, target, window, open_fixture = self.geomad_fixture(root, source)
+        with rasterio.open(root/'count.tif', 'r+') as dst:
+            dst.write(np.array([[100, 65535], [9999, 65535]], np.uint16), 1, window=window)
+        with patch('rasterio.open', side_effect=open_fixture):
+            check_geomad_sources([src], YEAR, source)
+            with loader.load([src], target) as geomad:
+                self.assertEqual(geomad['count'].rio.nodata, 65535)
+                np.testing.assert_array_equal(geomad['count'].values[0], [[100, 65535], [9999, 65535]])
+                arrays, rgb = prepare(geomad, target, source)
+            np.testing.assert_array_equal(arrays['rgb_valid'], [[True, False], [True, False]])
+            self.assertTrue((rgb[:, 0, 1] == 0).all())
