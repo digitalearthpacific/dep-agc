@@ -29,9 +29,9 @@ from pystac_client.stac_api_io import StacApiIO
 import requests
 import typer
 
-from src.task import PROCESSING, run_tile
+from src.task import processing_metadata, run_tile
 from src.utils import (
-    DEP_STAC_URL, GEOMAD_COLLECTION, GEOMAD_NODATA, MODEL_BUFFER, MODEL_WEIGHTS,
+    GEOMAD_COLLECTION, GEOMAD_SOURCES, MODEL_BUFFER, MODEL_WEIGHTS, GeoMADVersion,
     parse_years, prepare_worldcover, process_tile,
 )
 
@@ -115,6 +115,7 @@ def main(
         str, typer.Option(help='HTTPS collections URL for the output STAC catalogue')
     ],
     overwrite: Annotated[bool, typer.Option('--overwrite/--no-overwrite', help='Replace existing results')] = False,
+    geomad_version: Annotated[GeoMADVersion, typer.Option(help='Input GeoMAD version')] = GeoMADVersion.PRODUCTION,
 ):
     """Produce a DEP aboveground carbon tile."""
     # Send logs to stderr so stdout only shows Item URIs.
@@ -184,11 +185,15 @@ def main(
 
         # Prepare WorldCover the first time it's needed, then reuse it.
         worldcover = cache(partial(prepare_worldcover, plan['tile']))
-        processor = partial(process_tile, model_dir=model_dir)
+        geomad_source = GEOMAD_SOURCES[geomad_version]
+        processor = partial(process_tile, model_dir=model_dir, geomad_source=geomad_source)
         # Use the same catalogue client and loader for all years.
-        catalogue = Client.open(DEP_STAC_URL, stac_io=StacApiIO(timeout=(10, 30), max_retries=0))
-        loader = OdcLoader(bands=list(GEOMAD_NODATA), groupby='solar_day', resampling='nearest',
-                           dtype='uint16', fail_on_error=True)
+        catalogue = Client.open(geomad_source.stac_url, stac_io=StacApiIO(timeout=(10, 30), max_retries=0))
+        nodata = geomad_source.nodata
+        stac_cfg = {GEOMAD_COLLECTION: {'assets': {band: {'nodata': value} for band, value in nodata.items()}}}
+        loader = OdcLoader(bands=list(nodata), groupby='solar_day', resampling='nearest', dtype='uint16',
+                           fail_on_error=True, stac_cfg=stac_cfg)
+        processing = processing_metadata(geomad_version.value)
 
         # Process one year at a time.
         for observation_year, itempath in pending:
@@ -202,7 +207,7 @@ def main(
                                     blocksize=512, overview_levels=[2, 4, 8], overview_resampling='nearest',
                                     compress='deflate', num_threads=1)
             stac_creator = StacCreator(itempath, collection_url_root=collection_url_root, with_raster=True,
-                                       set_geometry_from_input=True, processing=PROCESSING)
+                                       set_geometry_from_input=True, processing=processing)
             stac_writer = AwsStacWriter(itempath, client=client,
                                         s3_dump_kwargs={} if overwrite else {'IfNoneMatch': '*'})
 
@@ -210,7 +215,7 @@ def main(
             item_uri = run_tile(plan, observation_year,
                                 searcher=searcher, loader=loader, worldcover=worldcover,
                                 processor=processor, writer=writer, stac_creator=stac_creator, stac_writer=stac_writer,
-                                model_uri=model_uri, model_sha256=model_sha256)
+                                model_uri=model_uri, model_sha256=model_sha256, geomad_source=geomad_source)
             print(item_uri, flush=True)
             logger.info('Delivered tile %s for %d', tile_id, observation_year)
     except (APIError, BadZipFile, BotoCoreError, ClientError, OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:

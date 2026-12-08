@@ -2,12 +2,14 @@
 
 import configparser
 from datetime import datetime, timezone
+from enum import Enum
 import gc
 from itertools import product
 import logging
 import math
 from pathlib import Path
 import re
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from affine import Affine
@@ -28,14 +30,37 @@ import xarray as xr
 MODEL_BUFFER = 224
 STATUS_ASSUMED_ZERO = 7
 STATUS_NODATA = 255
-SUPPORTED_VERSION = '0.4.0'
 GEOMAD_REFLECTANCE_SCALE = 0.0001
-GEOMAD_NODATA = {'red': 0, 'green': 0, 'blue': 0, 'nir': 0, 'count': 9999}
-DEP_STAC_URL = 'https://stac.digitalearthpacific.org'
 GEOMAD_COLLECTION = 'dep_s2_geomad'
-GEOMAD_ASSET_PREFIX = (
-    f"https://dep-public-data.s3.us-west-2.amazonaws.com/{GEOMAD_COLLECTION}/{SUPPORTED_VERSION.replace('.', '-')}/"
-)
+
+
+class GeoMADVersion(str, Enum):
+    PRODUCTION = '0.4.0'
+    BETA = '1.0.0b5'
+
+
+class GeoMADSource(NamedTuple):
+    stac_url: str
+    asset_prefix: str
+    count_nodata: int
+
+    @property
+    def nodata(self):
+        return {'red': 0, 'green': 0, 'blue': 0, 'nir': 0, 'count': self.count_nodata}
+
+
+GEOMAD_SOURCES = {
+    GeoMADVersion.PRODUCTION: GeoMADSource(
+        'https://stac.digitalearthpacific.org',
+        f'https://dep-public-data.s3.us-west-2.amazonaws.com/{GEOMAD_COLLECTION}/0-4-0/', 9999,
+    ),
+    GeoMADVersion.BETA: GeoMADSource(
+        'https://stac.staging.digitalearthpacific.io',
+        f'https://dep-public-staging.s3.us-west-2.amazonaws.com/{GEOMAD_COLLECTION}/1-0-0b5/', 65535,
+    ),
+}
+DEFAULT_GEOMAD_SOURCE = GEOMAD_SOURCES[GeoMADVersion.PRODUCTION]
+
 WORLDCOVER_ROOT = 'https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021'
 WORLDCOVER_INDEX = f'{WORLDCOVER_ROOT}/esa_worldcover_grid.geojson'
 WORLDCOVER = f'{WORLDCOVER_ROOT}/map/ESA_WorldCover_10m_2021_v200_{{}}_Map.tif'
@@ -68,7 +93,7 @@ def parse_years(value: str) -> range:
     return range(start, end + 1)
 
 
-def check_geomad_sources(items, year):
+def check_geomad_sources(items, year, geomad_source=DEFAULT_GEOMAD_SOURCE):
     """Check the source metadata and TIFFs before ODC reads the buffered tile."""
     annual_start = datetime(year, 1, 1, tzinfo=timezone.utc)
     annual_end = datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
@@ -85,12 +110,12 @@ def check_geomad_sources(items, year):
                 or shape != (9600, 9600) or transform[:2] != (10, 0) or transform[3:5] != (0, -10)):
             raise ValueError(f'Unexpected GeoMAD grid metadata for {item.id}')
 
-        for band, nodata in GEOMAD_NODATA.items():
+        for band, nodata in geomad_source.nodata.items():
             asset = item.assets.get(band)
             if asset is None:
                 raise ValueError(f'Missing required {band} asset for GeoMAD Item {item.id}')
             asset_years = re.findall(r'(?<![0-9])([0-9]{4})(?![0-9])', urlsplit(asset.href).path)
-            if not asset.href.startswith(GEOMAD_ASSET_PREFIX) or set(asset_years) != {f'{year:04d}'}:
+            if not asset.href.startswith(geomad_source.asset_prefix) or set(asset_years) != {f'{year:04d}'}:
                 raise ValueError(f'Unexpected GeoMAD asset year or version for {item.id}/{band}')
             # AGC uses fixed band scaling, so check the scale and offset before loading.
             spec = asset.extra_fields['raster:bands'][0]
@@ -169,14 +194,14 @@ def align_worldcover(tile, geographic, sources):
     return cover, available
 
 
-def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir):
+def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir, geomad_source=DEFAULT_GEOMAD_SOURCE):
     """Run height inference and return the carbon and status layers."""
     try:
-        arrays, rgb = prepare(geomad, buffered_tile)
+        arrays, rgb = prepare(geomad, buffered_tile, geomad_source)
     finally:
         geomad.close()
     # The caller holds the dataset through this call. Release its bands before inference.
-    for band in GEOMAD_NODATA:
+    for band in geomad_source.nodata:
         del geomad[band]
     # The loader uses rioxarray accessors, which can retain arrays in reference cycles.
     gc.collect()
@@ -194,21 +219,22 @@ def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir):
     return tile_products(tile, buffered_tile, arrays, height, worldcover)
 
 
-def prepare(geomad, buffered_tile):
+def prepare(geomad, buffered_tile, geomad_source=DEFAULT_GEOMAD_SOURCE):
     if geomad.sizes.get('time') != 1:
         raise ValueError('Expected one annual GeoMAD observation')
+    nodata_by_band = geomad_source.nodata
     # ODC can prefer newer STAC band metadata over the raster:bands values checked above.
-    for band, nodata in GEOMAD_NODATA.items():
+    for band, nodata in nodata_by_band.items():
         if geomad[band].rio.nodata != nodata:
             raise ValueError(f'Loaded GeoMAD NoData differs for {band}')
 
     height, width = buffered_tile.shape
     dims = ('time', *buffered_tile.dimensions)
     if geomad.odc.geobox != buffered_tile or any(
-        geomad[name].dims != dims or geomad[name].dtype != np.uint16 for name in GEOMAD_NODATA
+        geomad[name].dims != dims or geomad[name].dtype != np.uint16 for name in nodata_by_band
     ):
         raise ValueError("Expected uint16 GeoMAD bands on the buffered grid")
-    bands = [geomad[name].isel(time=0).data for name in GEOMAD_NODATA]
+    bands = [geomad[name].isel(time=0).data for name in nodata_by_band]
     rgb = np.empty((3, height, width), np.uint8)
     rgb_valid = np.empty((height, width), bool)
     ndvi = np.empty((height, width), np.float32)
@@ -218,7 +244,7 @@ def prepare(geomad, buffered_tile):
     for row, col in product(range(0, height, block_size), range(0, width, block_size)):
         placement = (slice(row, row + block_size), slice(col, col + block_size))
         raw = np.stack([np.asarray(band[placement]) for band in bands])
-        valid = np.stack([band != nodata for band, nodata in zip(raw, GEOMAD_NODATA.values())])
+        valid = np.stack([band != nodata for band, nodata in zip(raw, nodata_by_band.values())])
         supported = valid[:3].all(axis=0) & valid[4] & (raw[4] > 0)
         rgb[:, *placement] = encode(raw[:3], supported)
         rgb_valid[placement] = supported

@@ -132,7 +132,7 @@ class DeliveryTests(unittest.TestCase):
         # Small rasters retain the official tile footprint, including at the antimeridian.
         grid = Mock(tile_geobox=lambda index: PACIFIC_GRID_10[index].zoom_out(150))
         self.enterContext(patch('src.run_task.PACIFIC_GRID_10', grid))
-        self.enterContext(patch('src.task.check_geomad_sources'))
+        self.check_geomad = self.enterContext(patch('src.task.check_geomad_sources'))
         self.load = self.enterContext(patch('src.run_task.OdcLoader.load',
                                            side_effect=lambda items, area: int(items[0].id[-4:])))
         self.real_open = rasterio.open
@@ -161,7 +161,7 @@ class DeliveryTests(unittest.TestCase):
             path = self.store/path.removeprefix(HTTPS_PREFIX)
         return self.real_open(path, *args, **kwargs)
 
-    def tile_dataset(self, year, cover, tile, buffered, *, model_dir):
+    def tile_dataset(self, year, cover, tile, buffered, *, model_dir, geomad_source):
         self.assertEqual({name: (model_dir/name).read_bytes() for name in MODEL_DATA}, MODEL_DATA)
         values, _ = fixture_values()
         return xr.Dataset({
@@ -169,9 +169,11 @@ class DeliveryTests(unittest.TestCase):
             'status': wrap_xr(values['status'], tile, nodata=STATUS_NODATA),
         })
 
-    def invoke(self, year='2024', tile_id=TILE, *, overwrite=False, model_uri=MODEL_ZIP_URI):
+    def invoke(self, year='2024', tile_id=TILE, *, overwrite=False, model_uri=MODEL_ZIP_URI, geomad_version=None):
         args = {'tile-id': tile_id, 'year': year, 'model-zip-uri': model_uri, 'output-bucket': BUCKET,
                 'version': VERSION, 'collection-url-root': COLLECTION_ROOT + '/'}
+        if geomad_version is not None:
+            args['geomad-version'] = geomad_version
         return CliRunner().invoke(COMMAND, [
             word for flag, value in args.items() for word in (f'--{flag}', value)
         ] + (['--overwrite'] if overwrite else []))
@@ -208,6 +210,18 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual([call.kwargs['model_dir'] for call in self.process.call_args_list], [self.model_entry] * 2)
         self.download.assert_called_once_with(SIGNED_MODEL_URIS[0], stream=True, timeout=(10, 60))
         archive.assert_called_once()
+
+    def test_beta_geomad_source_keeps_the_agc_output_version(self):
+        result = self.invoke('2025', geomad_version='1.0.0b5')
+        self.assertEqual(result.exit_code, 0, result.output)
+        item_path = keys(TILE, 2025)['item']
+        self.assertEqual(result.stdout.splitlines(), [HTTPS_PREFIX + item_path])
+        item = json.loads((self.store/item_path).read_text(encoding='utf-8'))
+        self.assertIn('dep_s2_geomad 1.0.0b5', item['properties']['processing:lineage'])
+        self.assertEqual(self.catalogue.call_args.args, ('https://stac.staging.digitalearthpacific.io',))
+        source = self.check_geomad.call_args.args[2]
+        self.assertEqual(source.nodata['count'], 65535)
+        self.assertEqual(self.process.call_args.kwargs['geomad_source'], source)
         self.assertEqual(sha256((self.model_entry/MODEL_ZIP_NAME).read_bytes()).hexdigest(), self.model_sha256)
 
     def test_geomad_discovery_queries_the_buffer_and_rejects_missing_coverage(self):
