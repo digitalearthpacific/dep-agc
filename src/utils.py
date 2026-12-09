@@ -13,6 +13,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from affine import Affine
+import geopandas as gpd
 import numpy as np
 from odc.geo.xr import wrap_xr
 import rasterio
@@ -77,6 +78,12 @@ HEIGHT_TO_CARBON_COEFFICIENT = 3.744
 HEIGHT_TO_CARBON_EXPONENT = 1.391
 
 MODEL_WEIGHTS = 'Delta1_model_traced.pth'
+
+
+def read_adm0(country, source=None):
+    """Read the full GADM 4.1 country boundary used by AGC."""
+    uri = f'https://geodata.ucdavis.edu/gadm/gadm4.1/gpkg/gadm41_{country}.gpkg'
+    return gpd.read_file(source or uri, layer='ADM_ADM_0')
 
 
 def parse_years(value: str) -> range:

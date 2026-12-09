@@ -4,20 +4,18 @@ import json
 import sys
 from typing import Annotated
 
-import geopandas as gpd
 import typer
 from dep_tools.grids import COUNTRIES_AND_CODES
 from pystac_client import Client
 from pystac_client.stac_api_io import StacApiIO
 
-from src.utils import GEOMAD_COLLECTION, GEOMAD_SOURCES, GeoMADVersion
+from src.utils import GEOMAD_COLLECTION, GEOMAD_SOURCES, GeoMADVersion, read_adm0
 
 
 def country_geometry(code):
     """Return a GADM country outline, simplified to keep the search request small."""
-    country = gpd.read_file(f'https://geodata.ucdavis.edu/gadm/gadm4.1/gpkg/gadm41_{code}.gpkg', layer='ADM_ADM_0')
     # About 170 m, far below the 96 km tile size. Topology is kept so small islands survive.
-    return country.geometry.union_all().simplify(0.0015)
+    return read_adm0(code).geometry.union_all().simplify(0.0015)
 
 
 def main(

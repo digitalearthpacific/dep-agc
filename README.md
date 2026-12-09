@@ -72,6 +72,26 @@ Modelled zeros and low-NDVI assumed zeros are valid carbon estimates, distinct
 from NoData. Pixels outside WorldCover coverage are NoData in both rasters.
 The status raster reserves `255` for NoData.
 
+## Calculate country totals
+
+After the expected AGC Items are indexed in the STAC API, pass the country’s expected
+`tile-id` and string `year` records from the Argo task array. Use a separate
+invocation for each AGC release.
+
+```sh
+python -m src.country_summary --country FJI --release 0-1-3 \
+  --stac-url https://stac.staging.digitalearthpacific.io \
+  --tasks fiji_tasks.json --output country_totals.json
+```
+
+The command uses the full ADM0 geometry from the same GADM 4.1 GeoPackage as
+the task planner (`--boundary` accepts a local copy). It loads the native 10 m
+rasters and weights valid pixels, including zero, by their ground area inside
+the boundary. Pixels that cross the boundary contribute only their in-country
+area. Coverage uses the full boundary area, including water.
+The command updates the local JSON after validating the expected COG pairs,
+preserving the other country, year and release records.
+
 ## Build and release
 
 Build locally from the repository root with `docker build -t dep-agc:local .`.
