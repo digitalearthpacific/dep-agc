@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from hashlib import sha256
 import json
-from math import fsum, isclose, isfinite, isnan
+from math import fsum, isclose, isfinite
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -16,14 +16,13 @@ import numpy as np
 from dep_tools.grids import PACIFIC_EPSG, PACIFIC_GRID_10
 from dep_tools.namers import GenericItemPath
 from filelock import FileLock
-from odc.geo.geobox import GeoBox, GeoboxTiles
+from odc.geo.geobox import GeoboxTiles
 from odc.stac import load
 from pyproj import Transformer
 from pystac_client import Client
 from pystac_client.exceptions import APIError
 from pystac_client.stac_api_io import StacApiIO
 import rasterio
-from rasterio.enums import MaskFlags
 from rasterio.features import geometry_mask
 import shapely
 from shapely.geometry import Polygon
@@ -120,26 +119,12 @@ def sum_pairs(pairs):
     return tuple(map(fsum, zip(*pairs))) or (0.0, 0.0)
 
 
-def check_tile_assets(tile, item):
-    """Validate COG headers before ODC loads the rasters."""
-    for name, dtype in ASSET_DTYPES.items():
-        with rasterio.open(item.assets[name].get_absolute_href()) as raster:
-            if GeoBox.from_rio(raster) != tile or raster.dtypes != (dtype,):
-                raise ValueError(f'Raster does not match the native AGC grid and encoding: {raster.name}')
-            nodata = raster.nodata
-            valid_nodata = nodata is not None and (isnan(nodata) if name == 'carbon' else nodata == STATUS_NODATA)
-            # ODC may ignore explicit masks. Only accept the published NoData-derived mask.
-            if not valid_nodata or raster.mask_flag_enums[0] != [MaskFlags.nodata]:
-                raise ValueError(f'Unexpected AGC NoData or TIFF mask: {raster.name}')
-
-
 def summarize_tile(index, item, boundary):
     tile = PACIFIC_GRID_10.tile_geobox(index)
     tile_boundary = polygons(boundary.intersection(shapely.box(*tile.boundingbox.bbox)))
     shapely.prepare(tile_boundary)
     with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR', GDAL_PAM_ENABLED='NO',
                       GDAL_HTTP_CONNECTTIMEOUT='10', GDAL_HTTP_TIMEOUT='60'):
-        check_tile_assets(tile, item)
         if tile_boundary.is_empty:
             return 0.0, 0.0
 

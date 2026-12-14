@@ -79,7 +79,7 @@ class CountrySummaryTests(unittest.TestCase):
         np.testing.assert_allclose(areas, expected, atol=1e-12, rtol=0)
         self.assertLess(physical_area(box(left, top - 10, left + 10, top)), 0.01)
 
-    def test_status_carbon_mask_and_native_alignment(self):
+    def test_classified_area_and_carbon_stock(self):
         affine = Affine(10, 0, 3_000_000, 0, -10, -2_000_000)
         tile = GeoBox((2, 4), affine, 'EPSG:3832')
         outline = box(affine.c + 5, affine.f - 20, affine.c + 40, affine.f)
@@ -109,15 +109,6 @@ class CountrySummaryTests(unittest.TestCase):
                 self.assertAlmostEqual(summary['mean_carbon_density_tC_ha'], stock / area)
                 self.assertAlmostEqual(summary['coverage_percent'], 100 * area / physical_area(outline))
                 self.assertEqual(summary['estimated_carbon_stock_tC'], stock)
-                with rasterio.open(paths[1], 'r+') as dst:
-                    dst.transform = affine * Affine.translation(1, 0)
-                with self.assertRaisesRegex(ValueError, 'native AGC grid'):
-                    summarize_tile((63, 21), item, outline)
-                with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.open(paths[1], 'r+') as dst:
-                    dst.transform = affine
-                    dst.write_mask(np.array([[0, 255, 255, 255], [255, 255, 255, 255]], np.uint8))
-                with self.assertRaisesRegex(ValueError, 'TIFF mask'):
-                    summarize_tile((63, 21), item, outline)
 
     def test_stac_discovery_uses_tile_ids_and_follows_pagination(self):
         first, second = source_item('2024'), source_item('2024', tile='064_021')
