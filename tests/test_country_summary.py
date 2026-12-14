@@ -108,7 +108,8 @@ class CountrySummaryTests(unittest.TestCase):
                 self.assertAlmostEqual(stock, positive * 10, places=10)
                 summary = metrics(physical_area(outline), area, stock)
                 self.assertAlmostEqual(summary['mean_carbon_density_tC_ha'], stock / area)
-                self.assertAlmostEqual(summary['assessed_coverage_percent'], 100 * area / physical_area(outline))
+                self.assertAlmostEqual(summary['coverage_percent'], 100 * area / physical_area(outline))
+                self.assertEqual(summary['estimated_carbon_stock_tC'], stock)
                 with rasterio.open(paths[1], 'r+') as dst:
                     dst.transform = affine * Affine.translation(1, 0)
                 with self.assertRaisesRegex(ValueError, 'native AGC grid'):
@@ -138,7 +139,7 @@ class CountrySummaryTests(unittest.TestCase):
     def test_stac_discovery_failures_leave_existing_file_untouched(self):
         with TemporaryDirectory() as temp:
             output = Path(temp) / 'country_totals.json'
-            original = b'{"TON":{"2024":{"0-1-3":{"polygon_area_ha":123}}}}\n'
+            original = b'{"TON":{"2024":{"0-1-3":{"total_area_ha":123}}}}\n'
             output.write_bytes(original)
             tasks = Path(temp) / 'tasks.json'
             tasks.write_text('[{"tile-id":"063_021","year":"2024"}]', encoding='utf-8')
@@ -157,12 +158,38 @@ class CountrySummaryTests(unittest.TestCase):
                         main('FJI', '0-1-3', STAC_URL, tasks, output)
                     self.assertEqual(output.read_bytes(), original)
 
+    def test_zero_carbon_and_no_assessed_area(self):
+        for area, coverage, carbon in ((5, 50, 0), (0, 0, None)):
+            with self.subTest(assessed_area=area):
+                self.assertEqual(metrics(10, area, 0), {
+                    'total_area_ha': 10,
+                    'assessed_area_ha': area,
+                    'coverage_percent': coverage,
+                    'mean_carbon_density_tC_ha': carbon,
+                    'estimated_carbon_stock_tC': carbon,
+                })
+
+    def test_invalid_totals_leave_existing_file_untouched(self):
+        for values in ((0, 0, 0), (10, -1, 0), (10, 5, -1), (10, 0, np.nan), (10, 5, np.inf), (10, 11, 0)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                metrics(*values)
+
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / 'country_totals.json'
+            update_totals(output, 'FJI', '0-1-3', {'2024': metrics(10, 5, 25)})
+            original = output.read_bytes()
+            invalid = metrics(10, 5, 25)
+            invalid['mean_carbon_density_tC_ha'] = np.nan
+            with self.assertRaises(ValueError):
+                update_totals(output, 'FJI', '0-1-3', {'2024': invalid})
+            self.assertEqual(output.read_bytes(), original)
+
     def test_update_preserves_other_countries_years_and_releases(self):
         with TemporaryDirectory() as temp:
             output = Path(temp) / 'country_totals.json'
-            original = {'TON': {'2024': {'0-1-3': {'polygon_area_ha': 1}}},
-                        'FJI': {'2021': {'0-1-3': {'polygon_area_ha': 2}},
-                                '2024': {'0-1-2': {'polygon_area_ha': 3}}}}
+            original = {'TON': {'2024': {'0-1-3': {'total_area_ha': 1}}},
+                        'FJI': {'2021': {'0-1-3': {'total_area_ha': 2}},
+                                '2024': {'0-1-2': {'total_area_ha': 3}}}}
             output.write_text(json.dumps(original), encoding='utf-8')
             update_totals(output, 'FJI', '0-1-3', {'2024': metrics(10, 5, 25)})
             original['FJI']['2024']['0-1-3'] = metrics(10, 5, 25)

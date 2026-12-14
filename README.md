@@ -92,6 +92,12 @@ area. Coverage uses the full boundary area, including water.
 The command updates the local JSON after validating the expected COG pairs,
 preserving the other country, year and release records.
 
+Each country, year and release record contains total area (`total_area_ha`),
+assessed area (`assessed_area_ha`), coverage (`coverage_percent`), mean carbon
+density (`mean_carbon_density_tC_ha`) and estimated carbon stock
+(`estimated_carbon_stock_tC`). With no assessed area, coverage is 0% and both
+carbon values are `null`. Valid carbon estimates of zero remain numeric.
+
 ## Build and release
 
 Build locally from the repository root with `docker build -t dep-agc:local .`.
