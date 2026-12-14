@@ -1,8 +1,8 @@
 """Calculate dashboard country totals from a complete set of AGC tiles."""
 
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from hashlib import sha256
 import json
 from math import fsum, isclose, isfinite, isnan
 from pathlib import Path
@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Annotated
 from urllib.parse import urlsplit
 
+import boto3
 import numpy as np
 from dep_tools.grids import PACIFIC_EPSG, PACIFIC_GRID_10
 from dep_tools.namers import GenericItemPath
@@ -28,6 +29,7 @@ import shapely
 from shapely.geometry import Polygon
 import typer
 
+from src.print_tasks import country_tiles
 from src.utils import STATUS_ASSUMED_ZERO, STATUS_NODATA, read_adm0
 
 COLLECTION = 'dep_s2_agc'
@@ -80,20 +82,10 @@ def pixel_areas(boundary, block):
     return areas
 
 
-def catalogue_tiles(stac_url, manifest, release):
-    tasks = json.loads(manifest.read_text(encoding='utf-8'))
-    if not isinstance(tasks, list) or not tasks:
-        raise ValueError('Expected a nonempty JSON array of tile-id and year records')
-    expected = {}
-    for task in tasks:
-        tile_id, year = task['tile-id'], task['year']
-        if not re.fullmatch(r'[0-9]{3}_[0-9]{3}', tile_id) or not re.fullmatch(r'(?!0000)[0-9]{4}', year):
-            raise ValueError(f'Invalid tile-id or year: {task!r}')
-        index = tuple(map(int, tile_id.split('_')))
-        namer = GenericItemPath(sensor='s2', dataset_id='agc', version=release, time=year)
-        expected[namer.basename(index)] = (index, namer)
-    if len(expected) != len(tasks):
-        raise ValueError('Duplicate tasks in the manifest')
+def catalogue_tiles(stac_url, tile_ids, year, release):
+    namer = GenericItemPath(sensor='s2', dataset_id='agc', version=release, time=year)
+    indexes = [tuple(map(int, tile_id.split('_'))) for tile_id in tile_ids]
+    expected = {namer.basename(index): index for index in indexes}
 
     try:
         client = Client.open(stac_url, stac_io=StacApiIO(timeout=(10, 30), max_retries=0))
@@ -103,23 +95,21 @@ def catalogue_tiles(stac_url, manifest, release):
     if collection is None or collection.id != COLLECTION:
         raise ValueError(f'STAC collection {COLLECTION} is unavailable at {stac_url}')
 
-    tiles = defaultdict(dict)
-    seen = set()
+    tiles = {}
     for item in client.search(collections=[COLLECTION], ids=list(expected)).items():
         if item.collection_id != COLLECTION or item.id not in expected:
             raise ValueError(f'Unexpected STAC Item: {item.id} in collection {item.collection_id}')
-        if item.id in seen:
+        index = expected[item.id]
+        if index in tiles:
             raise ValueError(f'Duplicate STAC Item: {item.id}')
-        seen.add(item.id)
-        index, namer = expected[item.id]
         for name in ASSET_DTYPES:
             asset = item.assets.get(name)
             href = asset.get_absolute_href() if asset else None
             if not href or not urlsplit(href).path.endswith('/' + namer.path(index, name)):
                 raise ValueError(f'Missing or unexpected {name} asset for {item.id} in release {release}')
-        tiles[index][namer.time] = item
+        tiles[index] = item
 
-    missing = expected.keys() - seen
+    missing = [name for name, index in expected.items() if index not in tiles]
     if missing:
         raise ValueError(f'Missing {len(missing)} expected STAC Items: {", ".join(sorted(missing))}')
     return tiles
@@ -130,40 +120,37 @@ def sum_pairs(pairs):
     return tuple(map(fsum, zip(*pairs))) or (0.0, 0.0)
 
 
-def check_tile_assets(tile, items):
+def check_tile_assets(tile, item):
     """Validate COG headers before ODC loads the rasters."""
-    for item in items:
-        for name, dtype in ASSET_DTYPES.items():
-            with rasterio.open(item.assets[name].get_absolute_href()) as raster:
-                if GeoBox.from_rio(raster) != tile or raster.dtypes != (dtype,):
-                    raise ValueError(f'Raster does not match the native AGC grid and encoding: {raster.name}')
-                nodata = raster.nodata
-                valid_nodata = nodata is not None and (isnan(nodata) if name == 'carbon' else nodata == STATUS_NODATA)
-                # ODC may ignore explicit masks. Only accept the published NoData-derived mask.
-                if not valid_nodata or raster.mask_flag_enums[0] != [MaskFlags.nodata]:
-                    raise ValueError(f'Unexpected AGC NoData or TIFF mask: {raster.name}')
+    for name, dtype in ASSET_DTYPES.items():
+        with rasterio.open(item.assets[name].get_absolute_href()) as raster:
+            if GeoBox.from_rio(raster) != tile or raster.dtypes != (dtype,):
+                raise ValueError(f'Raster does not match the native AGC grid and encoding: {raster.name}')
+            nodata = raster.nodata
+            valid_nodata = nodata is not None and (isnan(nodata) if name == 'carbon' else nodata == STATUS_NODATA)
+            # ODC may ignore explicit masks. Only accept the published NoData-derived mask.
+            if not valid_nodata or raster.mask_flag_enums[0] != [MaskFlags.nodata]:
+                raise ValueError(f'Unexpected AGC NoData or TIFF mask: {raster.name}')
 
 
-def summarize_tile(index, sources, boundary):
+def summarize_tile(index, item, boundary):
     tile = PACIFIC_GRID_10.tile_geobox(index)
     tile_boundary = polygons(boundary.intersection(shapely.box(*tile.boundingbox.bbox)))
     shapely.prepare(tile_boundary)
-    year_items = sorted(sources.items())
-    items = [item for _, item in year_items]
     with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR', GDAL_PAM_ENABLED='NO',
                       GDAL_HTTP_CONNECTTIMEOUT='10', GDAL_HTTP_TIMEOUT='60'):
-        check_tile_assets(tile, items)
+        check_tile_assets(tile, item)
         if tile_boundary.is_empty:
-            return dict.fromkeys(sources, (0.0, 0.0))
+            return 0.0, 0.0
 
-        blocks = {year: [] for year in sources}
+        blocks = []
         grid = GeoboxTiles(tile, (BLOCK_SIZE, BLOCK_SIZE))
         chunks = dict.fromkeys(tile.dimensions, BLOCK_SIZE) | {'time': 1}
         stac_cfg = {COLLECTION: {'assets': {
             name: {'data_type': dtype, 'nodata': 'nan' if name == 'carbon' else STATUS_NODATA}
             for name, dtype in ASSET_DTYPES.items()
         }}}
-        with load(items, bands=list(ASSET_DTYPES), geobox=tile, chunks=chunks, groupby='id',
+        with load([item], bands=list(ASSET_DTYPES), geobox=tile, chunks=chunks, groupby='id',
                   resampling='nearest', use_overviews=False, fail_on_error=True, stac_cfg=stac_cfg) as data:
             carbon, status = data['carbon'].data, data['status'].data
             for block in np.ndindex(tuple(grid.shape)):
@@ -171,19 +158,18 @@ def summarize_tile(index, sources, boundary):
                 if areas is None:
                     continue
                 roi = grid.roi[block]
-                for t, (year, item) in enumerate(year_items):
-                    # Tile workers already run in parallel. Compute just this chunk in the worker's GDAL environment.
-                    classes = status[t, *roi].compute(scheduler='synchronous')
-                    valid = np.isin(classes, CLASSIFIED) & (areas > 0)
-                    if not valid.any():
-                        continue
-                    density = carbon[t, *roi].compute(scheduler='synchronous')
-                    valid &= np.isfinite(density)
-                    values, weights = density[valid], areas[valid]
-                    if np.any(values < 0):
-                        raise ValueError(f'Negative classified carbon in {item.assets["carbon"].href}')
-                    blocks[year].append((weights.sum(dtype=np.float64), (weights * values).sum(dtype=np.float64)))
-    return {year: sum_pairs(totals) for year, totals in blocks.items()}
+                # Tile workers already run in parallel. Compute just this chunk in the worker's GDAL environment.
+                classes = status[0, *roi].compute(scheduler='synchronous')
+                valid = np.isin(classes, CLASSIFIED) & (areas > 0)
+                if not valid.any():
+                    continue
+                density = carbon[0, *roi].compute(scheduler='synchronous')
+                valid &= np.isfinite(density)
+                values, weights = density[valid], areas[valid]
+                if np.any(values < 0):
+                    raise ValueError(f'Negative classified carbon in {item.assets["carbon"].href}')
+                blocks.append((weights.sum(dtype=np.float64), (weights * values).sum(dtype=np.float64)))
+    return sum_pairs(blocks)
 
 
 def metrics(polygon_area, assessed, stock):
@@ -203,46 +189,88 @@ def metrics(polygon_area, assessed, stock):
     }
 
 
-def update_totals(path, country, release, summaries):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(path.with_name(f'.{path.name}.lock')), TemporaryDirectory(dir=path.parent) as directory:
-        data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-        for year, summary in summaries.items():
-            data.setdefault(country, {}).setdefault(year, {})[release] = summary
-        temporary = Path(directory) / path.name
-        temporary.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + '\n', encoding='utf-8')
-        temporary.replace(path)
-
-
-def main(
-    country: Annotated[str, typer.Option(help='GADM country code, such as FJI')],
-    release: Annotated[str, typer.Option(help='Dashboard release key, such as 0-1-3')],
-    stac_url: Annotated[str, typer.Option(help='STAC API base URL')],
-    tasks: Annotated[Path, typer.Option(help='JSON array of expected tile-id and year records')],
-    output: Annotated[Path, typer.Option(help='Local dashboard JSON to update')] = Path('country_totals.json'),
-    boundary: Annotated[Path | None, typer.Option(help='Local GADM 4.1 GeoPackage, if already downloaded')] = None,
-    workers: Annotated[int, typer.Option(min=1, help='Number of concurrent tile readers')] = 4,
-) -> None:
-    """Backfill country totals after the expected AGC tiles and their catalogue are available."""
-    country = country.upper()
-    if not re.fullmatch(r'[A-Z]{3}', country) or not re.fullmatch(r'[0-9]+(?:-[0-9]+){2}', release):
-        raise typer.BadParameter('Expected a three-letter country code and a release key such as 0-1-3')
-    tiles = catalogue_tiles(stac_url, tasks, release)
-    regions = read_adm0(country, boundary)
+def summarize_country(country, tiles, workers):
+    regions = read_adm0(country)
     geometry = regions.loc[regions['GID_0'] == country].to_crs(PACIFIC_EPSG).geometry
     outline = polygons(geometry.make_valid().union_all())
     if outline.is_empty or not outline.is_valid:
         raise ValueError(f'Invalid or empty ADM0 boundary for {country}')
     polygon_area = float(physical_area(outline))
-    by_year = defaultdict(list)
-    indexes, sources = zip(*sorted(tiles.items()))
+    indexes, items = zip(*sorted(tiles.items()))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for tile in pool.map(partial(summarize_tile, boundary=outline), indexes, sources):
-            for year, totals in tile.items():
-                by_year[year].append(totals)
-    summaries = {year: metrics(polygon_area, *sum_pairs(totals)) for year, totals in by_year.items()}
-    update_totals(output, country, release, summaries)
-    typer.echo(str(output))
+        totals = pool.map(partial(summarize_tile, boundary=outline), indexes, items)
+        return metrics(polygon_area, *sum_pairs(totals))
+
+
+def merged_totals(data, year, release, results):
+    for country, summary in results.items():
+        data.setdefault(country, {}).setdefault(year, {})[release] = summary
+    return (json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + '\n').encode()
+
+
+def update_totals(path, year, release, results):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(path.with_name(f'.{path.name}.lock')), TemporaryDirectory(dir=path.parent) as directory:
+        data = json.loads(path.read_bytes()) if path.exists() else {}
+        temporary = Path(directory) / path.name
+        temporary.write_bytes(merged_totals(data, year, release, results))
+        temporary.replace(path)
+
+
+def read_published_totals(client, bucket, key):
+    try:
+        response = client.get_object(Bucket=bucket, Key=key)
+    except client.exceptions.NoSuchKey:
+        return {}, {'IfNoneMatch': '*'}
+    with response['Body'] as body:
+        return json.load(body), {'IfMatch': response['ETag']}
+
+
+def main(
+    country: Annotated[str, typer.Option(help='Comma-separated GADM country codes or ALL')],
+    year: Annotated[int, typer.Option(min=1, max=9999)],
+    release: Annotated[str, typer.Option(help='Dashboard release key, such as 0-1-3')],
+    stac_url: Annotated[str, typer.Option(help='AGC STAC API base URL')],
+    output: Annotated[Path | None, typer.Option(help='Local JSON file (default: country_totals.json)')] = None,
+    workers: Annotated[int, typer.Option(min=1, help='Number of concurrent tile readers')] = 4,
+    manifest_sha256: Annotated[str | None, typer.Option(help='Expected hash of the country-to-tile mapping')] = None,
+    output_bucket: Annotated[str | None, typer.Option(help='Publish the complete release to this S3 bucket')] = None,
+) -> None:
+    """Calculate annual AGC totals for one or more countries."""
+    if not re.fullmatch(r'[A-Z]{3}(,[A-Z]{3})*', country.upper()):
+        raise typer.BadParameter('Expected comma-separated country codes or ALL')
+    if not re.fullmatch(r'[0-9]+(?:-[0-9]+){2}', release):
+        raise typer.BadParameter('Expected a release key such as 0-1-3')
+    if output_bucket is not None and (not output_bucket or output is not None):
+        raise typer.BadParameter('Provide a bucket name with --output-bucket instead of --output')
+
+    groups = country_tiles(year, country)
+    if not groups or not all(groups.values()):
+        raise ValueError('Expected GeoMAD tiles for every requested country')
+    if manifest_sha256 is not None:
+        encoded = json.dumps(groups, sort_keys=True, separators=(',', ':')).encode()
+        if sha256(encoded).hexdigest() != manifest_sha256:
+            raise ValueError('Country tile assignments do not match --manifest-sha256')
+
+    if output_bucket:
+        key = f'{COLLECTION}/dashboard_stats/{release}/country_totals.json'
+        client = boto3.Session().client('s3')
+        data, condition = read_published_totals(client, output_bucket, key)
+
+    year_text = f'{year:04d}'
+    results = {}
+    for code, tile_ids in groups.items():
+        tiles = catalogue_tiles(stac_url, tile_ids, year_text, release)
+        results[code] = summarize_country(code, tiles, workers)
+
+    if output_bucket:
+        client.put_object(Bucket=output_bucket, Key=key, Body=merged_totals(data, year_text, release, results),
+                          ContentType='application/json', **condition)
+        typer.echo(f's3://{output_bucket}/{key}')
+    else:
+        output = output or Path('country_totals.json')
+        update_totals(output, year_text, release, results)
+        typer.echo(str(output))
 
 
 if __name__ == '__main__':
