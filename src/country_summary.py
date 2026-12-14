@@ -4,7 +4,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
-from math import fsum, isclose, isnan
+from math import fsum, isclose, isfinite, isnan
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -187,15 +187,19 @@ def summarize_tile(index, sources, boundary):
 
 
 def metrics(polygon_area, assessed, stock):
+    if not all(map(isfinite, (polygon_area, assessed, stock))):
+        raise ValueError('Total area, assessed area and estimated carbon stock must be finite')
+    if polygon_area <= 0 or assessed < 0 or stock < 0:
+        raise ValueError('Expected positive total area and nonnegative assessed area and estimated carbon stock')
     if assessed > polygon_area and not isclose(assessed, polygon_area, rel_tol=1e-8):
-        raise ValueError('Classified area exceeds the delivered boundary area')
+        raise ValueError('Assessed area exceeds total area')
     assessed = min(assessed, polygon_area)
     return {
-        'polygon_area_ha': polygon_area,
+        'total_area_ha': polygon_area,
         'assessed_area_ha': assessed,
-        'assessed_coverage_percent': min(100.0, 100 * assessed / polygon_area),
+        'coverage_percent': min(100.0, 100 * assessed / polygon_area),
         'mean_carbon_density_tC_ha': stock / assessed if assessed else None,
-        'assessed_carbon_stock_tC': stock if assessed else None,
+        'estimated_carbon_stock_tC': stock if assessed else None,
     }
 
 
