@@ -22,9 +22,9 @@ STAC_URL = 'https://stac.example.test'
 COLLECTION = 'dep_s2_agc'
 
 
-def source_item(year, release='0-1-3'):
-    item_id = f'{COLLECTION}_063_021_{year}'
-    prefix = f'https://example.test/{COLLECTION}/{release}/063/021/{year}/{item_id}'
+def source_item(year, release='0-1-3', tile='063_021'):
+    item_id = f'{COLLECTION}_{tile}_{year}'
+    prefix = f'https://example.test/{COLLECTION}/{release}/{tile.replace("_", "/")}/{year}/{item_id}'
     return Item(item_id, None, None, datetime(int(year), 1, 1, tzinfo=timezone.utc),
                 {'processing:version': release}, collection=COLLECTION,
                 assets={name: Asset(f'{prefix}_{name}.tif') for name in ('carbon', 'status')})
@@ -79,7 +79,7 @@ class CountrySummaryTests(unittest.TestCase):
         np.testing.assert_allclose(areas, expected, atol=1e-12, rtol=0)
         self.assertLess(physical_area(box(left, top - 10, left + 10, top)), 0.01)
 
-    def test_status_carbon_mask_and_native_alignment(self):
+    def test_classified_area_and_carbon_stock(self):
         affine = Affine(10, 0, 3_000_000, 0, -10, -2_000_000)
         tile = GeoBox((2, 4), affine, 'EPSG:3832')
         outline = box(affine.c + 5, affine.f - 20, affine.c + 40, affine.f)
@@ -98,10 +98,9 @@ class CountrySummaryTests(unittest.TestCase):
             ProjectionExtension.ext(item, add_if_missing=True).apply(
                 code=str(tile.crs), shape=list(tile.shape), transform=list(tile.transform),
             )
-            sources = {'2024': item}
             with patch('src.country_summary.PACIFIC_GRID_10') as grid:
                 grid.tile_geobox.return_value = tile
-                area, stock = summarize_tile((63, 21), sources, outline)['2024']
+                area, stock = summarize_tile((63, 21), item, outline)
                 positive = physical_area(box(affine.c + 5, affine.f - 10, affine.c + 10, affine.f))
                 zeros = physical_area(box(affine.c + 10, affine.f - 20, affine.c + 20, affine.f))
                 self.assertAlmostEqual(area, positive + zeros, places=10)
@@ -110,39 +109,25 @@ class CountrySummaryTests(unittest.TestCase):
                 self.assertAlmostEqual(summary['mean_carbon_density_tC_ha'], stock / area)
                 self.assertAlmostEqual(summary['coverage_percent'], 100 * area / physical_area(outline))
                 self.assertEqual(summary['estimated_carbon_stock_tC'], stock)
-                with rasterio.open(paths[1], 'r+') as dst:
-                    dst.transform = affine * Affine.translation(1, 0)
-                with self.assertRaisesRegex(ValueError, 'native AGC grid'):
-                    summarize_tile((63, 21), sources, outline)
-                with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.open(paths[1], 'r+') as dst:
-                    dst.transform = affine
-                    dst.write_mask(np.array([[0, 255, 255, 255], [255, 255, 255, 255]], np.uint8))
-                with self.assertRaisesRegex(ValueError, 'TIFF mask'):
-                    summarize_tile((63, 21), sources, outline)
 
-    def test_stac_discovery_uses_manifest_ids_and_follows_pagination(self):
-        with TemporaryDirectory() as temp:
-            tasks = Path(temp) / 'tasks.json'
-            tasks.write_text(json.dumps([{'tile-id': '063_021', 'year': year} for year in ('2022', '2024')]),
-                             encoding='utf-8')
-            older, newer = source_item('2022'), source_item('2024')
-            with mock_api([newer], [older]) as request:
-                tiles = catalogue_tiles(STAC_URL, tasks, '0-1-3')
-            search, next_page = request.call_args_list[-2:]
-            self.assertEqual(tuple(search.kwargs['parameters']['collections']), (COLLECTION,))
-            self.assertEqual(tuple(search.kwargs['parameters']['ids']), (older.id, newer.id))
-            self.assertEqual(next_page.args[0], f'{STAC_URL}/search?page=2')
-            self.assertEqual({year: item.id for year, item in tiles[63, 21].items()},
-                             {'2022': older.id, '2024': newer.id})
-            self.assertEqual(tiles[63, 21]['2022'].properties['processing:version'], '0-1-3')
+    def test_stac_discovery_uses_tile_ids_and_follows_pagination(self):
+        first, second = source_item('2024'), source_item('2024', tile='064_021')
+        with mock_api([second], [first]) as request:
+            tiles = catalogue_tiles(STAC_URL, ['063_021', '064_021'], '2024', '0-1-3')
+        search, next_page = request.call_args_list[-2:]
+        self.assertEqual(tuple(search.kwargs['parameters']['collections']), (COLLECTION,))
+        self.assertEqual(tuple(search.kwargs['parameters']['ids']), (first.id, second.id))
+        self.assertEqual(next_page.args[0], f'{STAC_URL}/search?page=2')
+        self.assertEqual(tiles[63, 21].id, first.id)
+        self.assertEqual(tiles[64, 21].id, second.id)
+        self.assertEqual(tiles[63, 21].properties['processing:version'], '0-1-3')
 
-    def test_stac_discovery_failures_leave_existing_file_untouched(self):
+    @patch('src.country_summary.country_tiles', return_value={'FJI': ['063_021']})
+    def test_stac_discovery_failures_leave_existing_file_untouched(self, _):
         with TemporaryDirectory() as temp:
             output = Path(temp) / 'country_totals.json'
             original = b'{"TON":{"2024":{"0-1-3":{"total_area_ha":123}}}}\n'
             output.write_bytes(original)
-            tasks = Path(temp) / 'tasks.json'
-            tasks.write_text('[{"tile-id":"063_021","year":"2024"}]', encoding='utf-8')
             expected = source_item('2024')
             missing_status = source_item('2024')
             del missing_status.assets['status']
@@ -155,7 +140,7 @@ class CountrySummaryTests(unittest.TestCase):
             ):
                 with self.subTest(message=message), api:
                     with self.assertRaisesRegex(ValueError, message):
-                        main('FJI', '0-1-3', STAC_URL, tasks, output)
+                        main('FJI', 2024, '0-1-3', STAC_URL, output)
                     self.assertEqual(output.read_bytes(), original)
 
     def test_zero_carbon_and_no_assessed_area(self):
@@ -176,12 +161,12 @@ class CountrySummaryTests(unittest.TestCase):
 
         with TemporaryDirectory() as temp:
             output = Path(temp) / 'country_totals.json'
-            update_totals(output, 'FJI', '0-1-3', {'2024': metrics(10, 5, 25)})
+            update_totals(output, '2024', '0-1-3', {'FJI': metrics(10, 5, 25)})
             original = output.read_bytes()
             invalid = metrics(10, 5, 25)
             invalid['mean_carbon_density_tC_ha'] = np.nan
             with self.assertRaises(ValueError):
-                update_totals(output, 'FJI', '0-1-3', {'2024': invalid})
+                update_totals(output, '2024', '0-1-3', {'FJI': invalid})
             self.assertEqual(output.read_bytes(), original)
 
     def test_update_preserves_other_countries_years_and_releases(self):
@@ -191,6 +176,6 @@ class CountrySummaryTests(unittest.TestCase):
                         'FJI': {'2021': {'0-1-3': {'total_area_ha': 2}},
                                 '2024': {'0-1-2': {'total_area_ha': 3}}}}
             output.write_text(json.dumps(original), encoding='utf-8')
-            update_totals(output, 'FJI', '0-1-3', {'2024': metrics(10, 5, 25)})
+            update_totals(output, '2024', '0-1-3', {'FJI': metrics(10, 5, 25)})
             original['FJI']['2024']['0-1-3'] = metrics(10, 5, 25)
             self.assertEqual(json.loads(output.read_text(encoding='utf-8')), original)

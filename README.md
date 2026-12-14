@@ -74,23 +74,33 @@ The status raster reserves `255` for NoData.
 
 ## Calculate country totals
 
-After the expected AGC Items are indexed in the STAC API, pass the country’s expected
-`tile-id` and string `year` records from the Argo task array. Use a separate
-invocation for each AGC release.
+After the expected AGC Items are indexed, run one year and release at a time.
+Use `--country FJI`, `--country FJI,TON,WSM` or `--country ALL`.
 
 ```sh
-python -m src.country_summary --country FJI --release 0-1-3 \
+python -m src.country_summary --country FJI --year 2024 --release 0-1-3 \
   --stac-url https://stac.staging.digitalearthpacific.io \
-  --tasks fiji_tasks.json --output country_totals.json
+  --output country_totals.json
 ```
 
-The command uses the full ADM0 geometry from the same GADM 4.1 GeoPackage as
-the task planner (`--boundary` accepts a local copy). It loads the native 10 m
+The command uses the same production GeoMAD tile selection as `src.print_tasks`
+and looks up AGC assets at `--stac-url`. It processes countries sequentially with
+four tile workers by default. Shared tiles are included for each country.
+
+To verify the selection, pass `--manifest-sha256` with the SHA-256 of the mapping
+from country codes to sorted tile ID lists, encoded as UTF-8 JSON with sorted
+keys and no whitespace.
+
+After all countries succeed, the command atomically updates the local file.
+Use `--output-bucket BUCKET` in place of `--output` to publish once to
+`s3://BUCKET/dep_s2_agc/dashboard_stats/<release>/country_totals.json`.
+The conditional write fails if the object changed or was created during processing.
+Both destinations preserve other country, year and release records unchanged.
+
+The command uses the full GADM 4.1 ADM0 boundary. It loads the native 10 m
 rasters and weights valid pixels, including zero, by their ground area inside
 the boundary. Pixels that cross the boundary contribute only their in-country
 area. Coverage uses the full boundary area, including water.
-The command updates the local JSON after validating the expected COG pairs,
-preserving the other country, year and release records.
 
 Each country, year and release record contains total area (`total_area_ha`),
 assessed area (`assessed_area_ha`), coverage (`coverage_percent`), mean carbon
