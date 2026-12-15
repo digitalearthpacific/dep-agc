@@ -34,11 +34,8 @@ output path in S3. This example writes to
 `s3://dep-public-staging/dep_s2_agc/0-1-0/075/025/2024/`.
 A year with an existing STAC Item is skipped unless you pass `--overwrite`.
 
-The runner uses production GeoMAD 0.4.0 by default. It preserves fractional
-reflectance values and uses positive observation counts across historical
-NoData conventions. GeoMAD 0.3.3 can supply neighbouring context only.
-The runner applies each source's reflectance offset within its footprint.
-Use `--geomad-version 1.0.0b5` to select staging GeoMAD.
+The runner uses production GeoMAD 0.4.0 by default. Use
+`--geomad-version 1.0.0b5` to select staging GeoMAD.
 
 The runner caches the ZIP, extracted model files, and ZIP checksum under
 `models/<ZIP filename>/<stable URL hash>/` in its working directory. Use a new

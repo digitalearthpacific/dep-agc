@@ -5,7 +5,6 @@ from math import isnan
 
 from dep_tools.loaders import OdcLoader
 from dep_tools.stac_utils import set_stac_properties
-from odc.geo.geobox import GeoBox
 import rasterio
 from shapely import orient_polygons
 from shapely.geometry import box, mapping
@@ -15,7 +14,6 @@ from src.utils import (
 )
 
 
-LEGACY_PREFIX = f'https://dep-public-data.s3.us-west-2.amazonaws.com/{GEOMAD_COLLECTION}/0-3-3/'
 UNITS = {'carbon': 't C/ha', 'status': '1'}
 STATUS = {0: 'excluded water', 1: 'unavailable inputs', 4: 'modelled (including genuine zero)',
           5: 'unknown classification', STATUS_ASSUMED_ZERO: 'NDVI-assumed zero'}
@@ -36,24 +34,11 @@ def processing_metadata(geomad_version):
 
 
 def load_geomad(sources, target):
-    """Load one annual mosaic and locate sources with non-zero reflectance offsets."""
-    reflectance_dtype = 'uint16'
-    offsets = []
-    for item in sources:
-        band = item.assets['red'].extra_fields['raster:bands'][0]
-        # Preserve historical fractional values without doubling ordinary reflectance storage.
-        if band['data_type'] == 'float32':
-            reflectance_dtype = 'float32'
-        if band['offset']:
-            grid = GeoBox.from_bbox(tuple(item.properties['proj:bbox']), crs=target.crs,
-                                    resolution=target.resolution, tight=True)
-            offsets.append((target.overlap_roi(grid), band['offset']))
-
     # ODC remaps native NoData to zero. AGC requires positive observation counts,
     # so missing and zero observations are equivalent.
-    loader = OdcLoader(bands=GEOMAD_BANDS, dtype={'*': reflectance_dtype, 'count': 'uint16'},
-                       nodata=0, groupby='solar_day', resampling='nearest', fail_on_error=True)
-    return loader.load(sources, target), offsets
+    loader = OdcLoader(bands=GEOMAD_BANDS, dtype='uint16', nodata=0, groupby='solar_day',
+                       resampling='nearest', fail_on_error=True)
+    return loader.load(sources, target)
 
 
 def run_tile(plan, year, *, searcher, worldcover, processor, writer, stac_creator, stac_writer,
@@ -69,9 +54,9 @@ def run_tile(plan, year, *, searcher, worldcover, processor, writer, stac_creato
     with rasterio.Env(GDAL_PAM_ENABLED='NO', PROJ_NETWORK='OFF', GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR',
                       GDAL_HTTP_CONNECTTIMEOUT='10', GDAL_HTTP_TIMEOUT='60', GDAL_HTTP_MULTIRANGE='NO'):
         cover = worldcover()
-        geomad, offsets = load_geomad(sources, target)
+        geomad = load_geomad(sources, target)
         # Use GeoMAD and WorldCover to estimate height and produce carbon and status.
-        data = processor(geomad, cover, tile, target, offsets=offsets)
+        data = processor(geomad, cover, tile, target)
         if set(data.data_vars) != set(UNITS):
             raise ValueError('Expected carbon and status tile layers')
         for name, dtype in (('carbon', 'float32'), ('status', 'uint8')):
@@ -91,10 +76,10 @@ def run_tile(plan, year, *, searcher, worldcover, processor, writer, stac_creato
 def tile_sources(plan, year, items, geomad_source):
     """Require the requested core while allowing gaps in neighbouring coverage."""
     context = box(*plan['buffered_tile'].boundingbox.bbox)
-    selected = [item for item in items if context.intersection(box(*item.properties['proj:bbox'])).area > 0]
+    selected = [item for item in items if item.assets['red'].href.startswith(geomad_source.asset_prefix)
+                and context.intersection(box(*item.properties['proj:bbox'])).area > 0]
     core = f'{GEOMAD_COLLECTION}_{plan["tile_id"]}_{year:04d}'
-    if not any(item.id == core and item.assets['red'].href.startswith(geomad_source.asset_prefix)
-               for item in selected):
+    if not any(item.id == core for item in selected):
         raise ValueError(f'Missing requested GeoMAD core: {core}')
     return selected
 
@@ -109,8 +94,6 @@ def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, m
     # dep-tools writes the GeoMAD source Items beside the outputs as a source-items asset,
     # and keeps the bounding box narrow when the tile crosses 180° longitude.
     item = stac_creator.process(data, tile_index, source_items=source_items)
-    if any(source.assets['red'].href.startswith(LEGACY_PREFIX) for source in source_items):
-        item.properties['processing:lineage'] += ' Neighbouring context includes dep_s2_geomad 0.3.3.'
     for name, asset in item.assets.items():
         for band in asset.extra_fields.get('raster:bands', []):
             band['unit'] = UNITS[name]

@@ -11,7 +11,6 @@ from typing import NamedTuple
 
 import geopandas as gpd
 import numpy as np
-from odc.geo.roi import roi_intersect3
 from odc.geo.xr import wrap_xr
 import rasterio
 from rasterio.enums import MaskFlags
@@ -154,10 +153,10 @@ def align_worldcover(tile, geographic, sources):
     return cover, available
 
 
-def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir, offsets):
+def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir):
     """Run height inference and return the carbon and status layers."""
     try:
-        arrays, rgb = prepare(geomad, buffered_tile, offsets)
+        arrays, rgb = prepare(geomad, buffered_tile)
     finally:
         geomad.close()
     # The caller holds the dataset through this call. Release its bands before inference.
@@ -179,7 +178,7 @@ def process_tile(geomad, worldcover, tile, buffered_tile, *, model_dir, offsets)
     return tile_products(tile, buffered_tile, arrays, height, worldcover)
 
 
-def prepare(geomad, buffered_tile, offsets):
+def prepare(geomad, buffered_tile):
     annual = geomad.squeeze('time')
     bands = [annual[name].data for name in GEOMAD_BANDS]
     height, width = buffered_tile.shape
@@ -191,33 +190,28 @@ def prepare(geomad, buffered_tile, offsets):
     block_size = 256
     for row, col in product(range(0, height, block_size), range(0, width, block_size)):
         placement = (slice(row, row + block_size), slice(col, col + block_size))
-        raw = np.stack([np.asarray(band[placement]) for band in bands[:4]])
-        count = np.asarray(bands[4][placement])
-        valid = np.isfinite(raw) & (raw != 0)
-        supported = valid[:3].all(axis=0) & (count > 0)
-        physical = raw.astype(np.float64) * GEOMAD_REFLECTANCE_SCALE
-        physical[~valid] = 0
-        # Historical neighbours can have a different reflectance offset.
-        # Apply it only to their overlap with this preparation block.
-        for window, offset in offsets:
-            local, _, _ = roi_intersect3(placement, window)
-            physical[:, *local] += offset
-        rgb[:, *placement] = encode(physical[:3], supported)
+        raw = np.stack([np.asarray(band[placement]) for band in bands])
+        valid = raw != 0
+        supported = valid[:3].all(axis=0) & (raw[4] > 0)
+        rgb[:, *placement] = encode(raw[:3], supported)
         rgb_valid[placement] = supported
         ndvi[placement], ndvi_valid[placement] = calculate_ndvi(
-            physical[0], physical[3], valid[0], valid[3],
+            raw[0], raw[3], valid[0], valid[3],
         )
     return dict(rgb_valid=rgb_valid, ndvi=ndvi, ndvi_valid=ndvi_valid), rgb
 
 
-def encode(physical, valid):
+def encode(raw, valid):
+    physical = raw.astype(np.float64) * GEOMAD_REFLECTANCE_SCALE
     rgb = np.clip(np.floor(physical * (255 / .25)), 1, 255).astype(np.uint8)
     rgb[:, ~valid] = 0
     return rgb
 
 
-def calculate_ndvi(r, n, red_valid, nir_valid):
+def calculate_ndvi(red, nir, red_valid, nir_valid):
     source = red_valid & nir_valid
+    r = red.astype(np.float64) * GEOMAD_REFLECTANCE_SCALE
+    n = nir.astype(np.float64) * GEOMAD_REFLECTANCE_SCALE
     finite = np.isfinite(r) & np.isfinite(n)
     with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
         denominator = n + r
@@ -225,7 +219,7 @@ def calculate_ndvi(r, n, red_valid, nir_valid):
         epsilon = 8 * np.finfo(np.float64).eps * np.maximum(1, np.abs(n) + np.abs(r))
         bad_denominator = ~np.isfinite(denominator) | (np.abs(denominator) <= epsilon)
         supported = source & finite & ~bad_denominator
-        ratio = np.full(r.shape, np.nan, np.float64)
+        ratio = np.full(red.shape, np.nan, np.float64)
         np.divide(n-r, denominator, out=ratio, where=supported)
         stored = ratio.astype(np.float32)
     valid = supported & np.isfinite(stored)
