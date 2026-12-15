@@ -27,7 +27,7 @@ from typer.testing import CliRunner
 import xarray as xr
 
 from src.run_task import main
-from src.utils import MODEL_BUFFER, STATUS_NODATA
+from src.utils import GEOMAD_SOURCES, MODEL_BUFFER, STATUS_NODATA, GeoMADVersion
 
 
 TILE = '075_025'
@@ -63,7 +63,7 @@ def model_zip_response(entries):
     return Mock(iter_content=Mock(return_value=[payload[:64], payload[64:]]))
 
 
-def geomad_results(*, bbox, collections, datetime, only=None):
+def geomad_results(*, bbox, collections, datetime, only=None, version=GeoMADVersion.PRODUCTION, legacy_core=False):
     year = datetime[:4]
     query = box(*bbox)
     items = []
@@ -83,6 +83,12 @@ def geomad_results(*, bbox, collections, datetime, only=None):
                             'proj:bbox': list(tile.boundingbox.bbox)},
             )
             item.set_self_href(f'https://example.org/noncanonical/{item_id}')
+            prefix = GEOMAD_SOURCES[version].asset_prefix
+            legacy = (year == '2023' and (col, row) == (74, 26)) or (legacy_core and (col, row) == (75, 25))
+            if legacy:
+                prefix = prefix.replace('/0-4-0/', '/0-3-3/')
+            band = dict(data_type='uint16', offset=-.1 if legacy else 0)
+            item.add_asset('red', pystac.Asset(f'{prefix}{item_id}_red.tif', extra_fields={'raster:bands': [band]}))
             items.append(item)
     return Mock(items=Mock(return_value=iter(items)), item_collection=Mock(return_value=pystac.ItemCollection(items)))
 
@@ -132,8 +138,7 @@ class DeliveryTests(unittest.TestCase):
         # Small rasters retain the official tile footprint, including at the antimeridian.
         grid = Mock(tile_geobox=lambda index: PACIFIC_GRID_10[index].zoom_out(150))
         self.enterContext(patch('src.run_task.PACIFIC_GRID_10', grid))
-        self.check_geomad = self.enterContext(patch('src.task.check_geomad_sources'))
-        self.load = self.enterContext(patch('src.run_task.OdcLoader.load',
+        self.load = self.enterContext(patch('src.task.OdcLoader.load',
                                            side_effect=lambda items, area: int(items[0].id[-4:])))
         self.real_open = rasterio.open
         self.enterContext(patch('rasterio.open', side_effect=self.open_raster))
@@ -161,7 +166,7 @@ class DeliveryTests(unittest.TestCase):
             path = self.store/path.removeprefix(HTTPS_PREFIX)
         return self.real_open(path, *args, **kwargs)
 
-    def tile_dataset(self, year, cover, tile, buffered, *, model_dir, geomad_source):
+    def tile_dataset(self, year, cover, tile, buffered, *, model_dir, offsets):
         self.assertEqual({name: (model_dir/name).read_bytes() for name in MODEL_DATA}, MODEL_DATA)
         values, _ = fixture_values()
         return xr.Dataset({
@@ -212,6 +217,7 @@ class DeliveryTests(unittest.TestCase):
         archive.assert_called_once()
 
     def test_beta_geomad_source_keeps_the_agc_output_version(self):
+        self.catalogue.return_value.search.side_effect = lambda **q: geomad_results(version=GeoMADVersion.BETA, **q)
         result = self.invoke('2025', geomad_version='1.0.0b5')
         self.assertEqual(result.exit_code, 0, result.output)
         item_path = keys(TILE, 2025)['item']
@@ -219,10 +225,30 @@ class DeliveryTests(unittest.TestCase):
         item = json.loads((self.store/item_path).read_text(encoding='utf-8'))
         self.assertIn('dep_s2_geomad 1.0.0b5', item['properties']['processing:lineage'])
         self.assertEqual(self.catalogue.call_args.args, ('https://stac.staging.digitalearthpacific.io',))
-        source = self.check_geomad.call_args.args[2]
-        self.assertEqual(source.nodata['count'], 65535)
-        self.assertEqual(self.process.call_args.kwargs['geomad_source'], source)
         self.assertEqual(sha256((self.model_entry/MODEL_ZIP_NAME).read_bytes()).hexdigest(), self.model_sha256)
+
+    def test_mixed_lineage_only_applies_to_the_year_with_legacy_context(self):
+        result = self.invoke('2023-2024')
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.load.call_count, 2)
+        for year in (2023, 2024):
+            paths = keys(TILE, year)
+            item = json.loads((self.store/paths['item']).read_text(encoding='utf-8'))
+            lineage = item['properties']['processing:lineage']
+            self.assertIn('dep_s2_geomad 0.4.0', lineage)
+            self.assertEqual('dep_s2_geomad 0.3.3' in lineage, year == 2023)
+            recorded = rustac.read_sync(str(self.store/paths['source-items']))['features']
+            self.assertEqual(len(recorded), 9)
+            originals = self.load.call_args_list[year - 2023].args[0]
+            self.assertEqual({v['id']: v['assets']['red']['href'] for v in recorded},
+                             {v.id: v.assets['red'].href for v in originals})
+
+    def test_legacy_core_cannot_replace_the_requested_production_version(self):
+        self.catalogue.return_value.search.side_effect = lambda **q: geomad_results(legacy_core=True, **q)
+        result = self.invoke()
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn('Missing requested GeoMAD core', result.stderr)
+        self.load.assert_not_called()
 
     def test_geomad_discovery_queries_the_buffer_and_rejects_missing_coverage(self):
         search = self.catalogue.return_value.search
@@ -239,7 +265,7 @@ class DeliveryTests(unittest.TestCase):
                     search.side_effect = lambda **query: geomad_results(only=neighbour_id, **query)
                     result = self.invoke('2024', tile_id)
                     self.assertEqual(result.exit_code, 1, result.output)
-                    self.assertIn('Annual GeoMAD Items do not cover the full output tile', result.stderr)
+                    self.assertIn('Missing requested GeoMAD core', result.stderr)
                     self.assertEqual(search.call_count, len(bounds))
                     for call, expected in zip(search.call_args_list, bounds, strict=True):
                         query = call.kwargs

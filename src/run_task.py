@@ -16,7 +16,6 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from dep_tools.aws import write_to_s3
 from dep_tools.grids import PACIFIC_GRID_10
-from dep_tools.loaders import OdcLoader
 from dep_tools.namers import S3ItemPath
 from dep_tools.searchers import PystacSearcher
 from dep_tools.stac_utils import StacCreator
@@ -186,13 +185,9 @@ def main(
         # Prepare WorldCover the first time it's needed, then reuse it.
         worldcover = cache(partial(prepare_worldcover, plan['tile']))
         geomad_source = GEOMAD_SOURCES[geomad_version]
-        processor = partial(process_tile, model_dir=model_dir, geomad_source=geomad_source)
-        # Use the same catalogue client and loader for all years.
+        processor = partial(process_tile, model_dir=model_dir)
+        # Use the same catalogue client for all years.
         catalogue = Client.open(geomad_source.stac_url, stac_io=StacApiIO(timeout=(10, 30), max_retries=0))
-        nodata = geomad_source.nodata
-        stac_cfg = {GEOMAD_COLLECTION: {'assets': {band: {'nodata': value} for band, value in nodata.items()}}}
-        loader = OdcLoader(bands=list(nodata), groupby='solar_day', resampling='nearest', dtype='uint16',
-                           fail_on_error=True, stac_cfg=stac_cfg)
         processing = processing_metadata(geomad_version.value)
 
         # Process one year at a time.
@@ -213,7 +208,7 @@ def main(
 
             # Validate the worker rasters and publish the Item after both COG writes.
             item_uri = run_tile(plan, observation_year,
-                                searcher=searcher, loader=loader, worldcover=worldcover,
+                                searcher=searcher, worldcover=worldcover,
                                 processor=processor, writer=writer, stac_creator=stac_creator, stac_writer=stac_writer,
                                 model_uri=model_uri, model_sha256=model_sha256, geomad_source=geomad_source)
             print(item_uri, flush=True)
