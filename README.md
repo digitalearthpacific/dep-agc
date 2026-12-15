@@ -34,6 +34,9 @@ output path in S3. This example writes to
 `s3://dep-public-staging/dep_s2_agc/0-1-0/075/025/2024/`.
 A year with an existing STAC Item is skipped unless you pass `--overwrite`.
 
+The runner uses production GeoMAD 0.4.0 by default. Use
+`--geomad-version 1.0.0b5` to select staging GeoMAD.
+
 The runner caches the ZIP, extracted model files, and ZIP checksum under
 `models/<ZIP filename>/<stable URL hash>/` in its working directory. Use a new
 ZIP filename for each model revision. The cache uses the same stable URL as the

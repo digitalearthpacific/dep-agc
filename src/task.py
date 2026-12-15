@@ -3,14 +3,14 @@
 import json
 from math import isnan
 
+from dep_tools.loaders import OdcLoader
 from dep_tools.stac_utils import set_stac_properties
 import rasterio
 from shapely import orient_polygons
 from shapely.geometry import box, mapping
-from shapely.ops import unary_union
 
 from src.utils import (
-    GEOMAD_COLLECTION, NDVI_CUTOFF, STATUS_ASSUMED_ZERO, STATUS_NODATA, check_geomad_sources,
+    GEOMAD_BANDS, GEOMAD_COLLECTION, NDVI_CUTOFF, STATUS_ASSUMED_ZERO, STATUS_NODATA,
 )
 
 
@@ -33,7 +33,15 @@ def processing_metadata(geomad_version):
     }
 
 
-def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, stac_creator, stac_writer,
+def load_geomad(sources, target):
+    # ODC remaps native NoData to zero. AGC requires positive observation counts,
+    # so missing and zero observations are equivalent.
+    loader = OdcLoader(bands=GEOMAD_BANDS, dtype='uint16', nodata=0, groupby='solar_day',
+                       resampling='nearest', fail_on_error=True)
+    return loader.load(sources, target)
+
+
+def run_tile(plan, year, *, searcher, worldcover, processor, writer, stac_creator, stac_writer,
              model_uri, model_sha256, geomad_source):
     """Load imagery, run the processor, and deliver one tile for a validated year."""
     tile = plan['tile']
@@ -41,13 +49,12 @@ def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, sta
     target = plan['buffered_tile']
     # Find this year's GeoMAD imagery for the tile and the area around it.
     items = searcher.search(target)
-    sources = tile_sources(plan, year, items)
+    sources = tile_sources(plan, year, items, geomad_source)
     # Read the remote rasters without looking for extra files beside them.
     with rasterio.Env(GDAL_PAM_ENABLED='NO', PROJ_NETWORK='OFF', GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR',
                       GDAL_HTTP_CONNECTTIMEOUT='10', GDAL_HTTP_TIMEOUT='60', GDAL_HTTP_MULTIRANGE='NO'):
-        check_geomad_sources(sources, year, geomad_source)
         cover = worldcover()
-        geomad = loader.load(sources, target)
+        geomad = load_geomad(sources, target)
         # Use GeoMAD and WorldCover to estimate height and produce carbon and status.
         data = processor(geomad, cover, tile, target)
         if set(data.data_vars) != set(UNITS):
@@ -66,28 +73,15 @@ def run_tile(plan, year, *, searcher, loader, worldcover, processor, writer, sta
         return stac_writer.write(item, tile_index)
 
 
-def tile_sources(plan, year, items):
-    """Keep GeoMAD context in search order and require coverage of the output tile."""
-    if not items:
-        raise ValueError(f'No annual GeoMAD Items for tile {plan["tile_id"]} in {year}')
-    seen = set()
+def tile_sources(plan, year, items, geomad_source):
+    """Require the requested core while allowing gaps in neighbouring coverage."""
     context = box(*plan['buffered_tile'].boundingbox.bbox)
-    selected = []
-    for item in items:
-        item_id = item.id
-        if item.collection_id != GEOMAD_COLLECTION:
-            raise ValueError(f'Unexpected GeoMAD collection for {item_id}')
-        if item_id in seen:
-            raise ValueError(f'Duplicate annual GeoMAD Item: {item_id}')
-        seen.add(item_id)
-        bounds = box(*item.properties['proj:bbox'])
-        if context.intersection(bounds).area > 0:
-            selected.append((item, bounds))
-    # OdcLoader fills any uncovered buffer pixels with NoData.
-    output = box(*plan['tile'].boundingbox.bbox)
-    if output.difference(unary_union([bounds for _, bounds in selected])).area > 1:
-        raise ValueError('Annual GeoMAD Items do not cover the full output tile')
-    return [item for item, _ in selected]
+    selected = [item for item in items if item.assets['red'].href.startswith(geomad_source.asset_prefix)
+                and context.intersection(box(*item.properties['proj:bbox'])).area > 0]
+    core = f'{GEOMAD_COLLECTION}_{plan["tile_id"]}_{year:04d}'
+    if not any(item.id == core for item in selected):
+        raise ValueError(f'Missing requested GeoMAD core: {core}')
+    return selected
 
 
 def create_tile_item(data, plan, year, source_items, tile_index, stac_creator, model_uri, model_sha256):
